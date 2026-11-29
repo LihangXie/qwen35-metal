@@ -70,6 +70,15 @@ python3 tools/benchmark.py --model weights/qwen35-bf16.bin --prefill-chunk 32 --
 
 [分段及逐算子计时](docs/optimization-log/006-decode-profiling.md)覆盖模型层、LM head 和 CPU argmax。使用 `--profile-decode stages|ops`，可用 `--question-id` 选择已固定的 MT-Bench 题目。
 
+### Q8 GEMV 对照
+
+| Metal Q8，24 题 | TPOT 均值（ms） | ITL p95（ms） | 持续生成（tok/s） |
+|---|---:|---:|---:|
+| 原 GEMV | 21.78 | 23.01 | 45.92 |
+| 向量化 GEMV（`--q8-gemv-packed`） | 待测 | 待测 | 待测 |
+
+[数值验收及同权重 A/B 命令](docs/optimization-log/007-q8-packed-gemv.md)。
+
 ## 优化日志
 
 [按步骤阅读实现、数值验收和性能增量](docs/optimization-log/README.md)。

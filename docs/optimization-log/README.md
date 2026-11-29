@@ -11,3 +11,4 @@
 | [004](004-chunked-prefill.md) | BF16 32-token prefill |
 | [005](005-gdn-block.md) | Gated DeltaNet 块内递推 |
 | [006](006-decode-profiling.md) | Decode 分段及算子计时 |
+| [007](007-q8-packed-gemv.md) | Metal Q8 向量化 GEMV |

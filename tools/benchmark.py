@@ -46,13 +46,15 @@ def load_requests(dataset, checkpoint, question_ids=IDS):
     return requests
 
 
-def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode):
+def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode, q8_gemv_packed=False):
     cmd = [str(binary.resolve()), str(model), "--backend", backend, "--benchmark",
            "--prefill-chunk", str(chunk), "--generate", str(OUTPUT_TOKENS), *map(str, ids)]
     if block_gdn:
         cmd.append("--gdn-block")
     if profile_mode:
         cmd += ["--profile-decode", profile_mode]
+    if q8_gemv_packed:
+        cmd.append("--q8-gemv-packed")
     start = time.perf_counter()
     result = subprocess.run(cmd, capture_output=True, text=True)
     process_ms = (time.perf_counter() - start) * 1000
@@ -140,12 +142,17 @@ def main():
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--output", type=Path, default=Path("build/mt-bench-results.json"))
     parser.add_argument("--gdn-block", action="store_true")
+    parser.add_argument("--q8-gemv-packed", action="store_true")
     args = parser.parse_args()
     if args.gdn_block and args.prefill_chunk == 1:
         parser.error("--gdn-block requires --prefill-chunk greater than 1")
     if args.repeat < 1:
         parser.error("--repeat must be positive")
-    models = args.model or [Path("weights/qwen35-bf16.bin"), Path("weights/qwen35-q8.bin")]
+    if args.q8_gemv_packed and (args.backend == "cpu" or args.prefill_chunk > 1):
+        parser.error("--q8-gemv-packed requires a Metal backend and tokenwise prefill")
+    models = args.model or [Path("weights/qwen35-q8.bin")]
+    if not args.model and not args.q8_gemv_packed:
+        models.insert(0, Path("weights/qwen35-bf16.bin"))
     if args.prefill_chunk > 1 and not args.model:
         parser.error("select BF16 weights explicitly with --model for chunked prefill")
     if args.profile_decode and args.backend == "metal-step":
@@ -158,7 +165,7 @@ def main():
         for trial in range(args.repeat):
             for question_id, category, ids in requests:
                 row = run_request(args.binary, model, args.backend, ids, args.prefill_chunk,
-                                  args.gdn_block, args.profile_decode)
+                                  args.gdn_block, args.profile_decode, args.q8_gemv_packed)
                 row.update(question_id=question_id, category=category, trial=trial + 1)
                 rows.append(row)
                 print(f"{model.stem} {len(rows)}/{len(requests) * args.repeat}: "
@@ -170,7 +177,7 @@ def main():
         print(json.dumps(summary, indent=2), flush=True)
     report = dict(dataset="MT-Bench", revision=REVISION, dataset_sha256=DATASET_SHA256,
                   question_ids=question_ids, generated_tokens_per_request=OUTPUT_TOKENS,
-                  profile_decode=args.profile_decode,
+                  profile_decode=args.profile_decode, q8_gemv_packed=args.q8_gemv_packed,
                   backend=args.backend, prefill_chunk=args.prefill_chunk, gdn_block=args.gdn_block,
                   repeat=args.repeat, platform=platform.platform(), groups=groups)
     args.output.parent.mkdir(parents=True, exist_ok=True)

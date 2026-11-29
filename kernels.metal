@@ -70,6 +70,29 @@ kernel void matvec_q8(device float* s [[buffer(0)]], device const uchar* w [[buf
     matvec_row<true>(s, w, a, 4 * group + simd, lane, width);
 }
 
+// Eight lanes cover one Q8 block of 32 weights. Each SIMD group covers four rows.
+kernel void matvec_q8_packed(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                             constant Args& a [[buffer(2)]], uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint row = 16 * group + 4 * simd + lane / 8;
+    if (row >= a.count) return;
+    uint lane_in_row = lane % 8;
+    uint blocks_per_row = a.n / 32;
+    device const Q8Block* blocks = reinterpret_cast<device const Q8Block*>(w + a.w)
+                                  + row * blocks_per_row;
+    device const packed_float4* input = reinterpret_cast<device const packed_float4*>(s + a.x);
+    float sum = 0.0f;
+    for (uint block = 0; block < blocks_per_row; ++block) {
+        device const char4* values = reinterpret_cast<device const char4*>(blocks[block].values);
+        float4 x = float4(input[block * 8 + lane_in_row]);
+        sum += blocks[block].scale * dot(float4(values[lane_in_row]), x);
+    }
+    sum += simd_shuffle_xor(sum, 4);
+    sum += simd_shuffle_xor(sum, 2);
+    sum += simd_shuffle_xor(sum, 1);
+    if (lane_in_row == 0) s[a.out + row] = sum;
+}
+
 // One threadgroup computes 8 token rows by 16 output channels.
 kernel void matmul_bf16(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
                         constant Args& a [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]],

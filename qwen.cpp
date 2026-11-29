@@ -564,6 +564,7 @@ struct Options {
     bool benchmark = false;
     std::string_view profile_decode;
     bool block_gdn = false;
+    bool q8_gemv_packed = false;
     U prefill_chunk = 1;
     std::vector<U> prompt;
 };
@@ -653,7 +654,8 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
 int main(int argc, char** argv) try {
     if (argc < 3) {
         std::cerr << "usage: qwen MODEL [--backend cpu|metal|metal-step] [--generate N] "
-                     "[--eos ID] [--logits FILE] [--benchmark] [--prefill-chunk N] [--gdn-block] [--profile-decode stages|ops] TOKEN...\n";
+                     "[--eos ID] [--logits FILE] [--benchmark] [--prefill-chunk N] [--gdn-block] "
+                     "[--q8-gemv-packed] [--profile-decode stages|ops] TOKEN...\n";
         return 2;
     }
     Options options;
@@ -669,6 +671,10 @@ int main(int argc, char** argv) try {
         }
         if (arg == "--gdn-block") {
             options.block_gdn = true;
+            continue;
+        }
+        if (arg == "--q8-gemv-packed") {
+            options.q8_gemv_packed = true;
             continue;
         }
         if (++i >= argc) throw std::runtime_error("missing value for " + std::string(arg));
@@ -701,6 +707,9 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("prefill chunk must be between 1 and 32");
     if (options.prefill_chunk > 1 && model.c.q8)
         throw std::runtime_error("chunked prefill requires BF16 weights");
+    if (options.q8_gemv_packed &&
+        (!model.c.q8 || (options.backend != "metal" && options.backend != "metal-step")))
+        throw std::runtime_error("--q8-gemv-packed requires Q8 weights and a Metal backend");
     U chunk = std::min<U>(options.prefill_chunk, static_cast<U>(options.prompt.size()));
     if (options.block_gdn && options.prefill_chunk == 1)
         throw std::runtime_error("--gdn-block requires --prefill-chunk greater than 1");
@@ -712,7 +721,7 @@ int main(int argc, char** argv) try {
         infer(backend, model, state, options, context);
 #ifdef QWEN_METAL
     } else if (options.backend == "metal" || options.backend == "metal-step") {
-        Metal backend(model, state.size, options.backend == "metal-step");
+        Metal backend(model, state.size, options.backend == "metal-step", options.q8_gemv_packed);
         infer(backend, model, state, options, context);
 #endif
     } else {

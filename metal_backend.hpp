@@ -16,12 +16,13 @@ struct Metal {
     MTL::CommandBuffer* command = nullptr;
     MTL::ComputeCommandEncoder* encoder = nullptr;
     bool step;
+    bool q8_gemv_packed;
     DecodeProfile* profile = nullptr;
     bool lm_head = false;
 
-    Metal(const Model& model, U size, bool step)
+    Metal(const Model& model, U size, bool step, bool q8_gemv_packed)
         : pool(NS::TransferPtr(NS::AutoreleasePool::alloc()->init())),
-          device(NS::TransferPtr(MTL::CreateSystemDefaultDevice())), step(step) {
+          device(NS::TransferPtr(MTL::CreateSystemDefaultDevice())), step(step), q8_gemv_packed(q8_gemv_packed) {
         if (!device) throw std::runtime_error("no Metal device available in this process");
         if (!device->hasUnifiedMemory())
             throw std::runtime_error("Metal with unified memory is required");
@@ -46,7 +47,7 @@ struct Metal {
         if (!library) fail("Metal shader compilation failed", error);
         const char* names[] = {
             model.c.q8 ? "embed_q8" : "embed_bf16",
-            model.c.q8 ? "matvec_q8" : "matvec_bf16",
+            q8_gemv_packed ? "matvec_q8_packed" : model.c.q8 ? "matvec_q8" : "matvec_bf16",
             "rms_norm", "rope", "copy_values", "attention_scores", "softmax",
             "attention_context", "residual_add", "swiglu",
             "sigmoid_gate", "delta_conv", "delta_l2", "delta_decay", "delta_recur", "matmul_bf16", "delta_recur_block"
@@ -58,6 +59,8 @@ struct Metal {
             pipes[i] = NS::TransferPtr(device->newComputePipelineState(function.get(), &error));
             if (!pipes[i]) fail(names[i], error);
         }
+        if (q8_gemv_packed && pipes[size_t(Op::Matvec)]->threadExecutionWidth() != 32)
+            throw std::runtime_error("packed Q8 GEMV requires 32 SIMD lanes");
     }
 
     static NS::String* string(const char* s) { return NS::String::string(s, NS::UTF8StringEncoding); }
@@ -115,9 +118,10 @@ struct Metal {
         encoder->setBytes(&a, sizeof(a), 2);
         NS::UInteger width = pipeline->threadExecutionWidth();
         if (op == Op::Matvec) {
-            constexpr U rows_per_group = 4;
+            constexpr U simdgroups = 4;
+            U rows_per_group = q8_gemv_packed ? 4 * simdgroups : simdgroups;
             encoder->dispatchThreadgroups(MTL::Size((count + rows_per_group - 1) / rows_per_group, 1, 1),
-                                          MTL::Size(width * rows_per_group, 1, 1));
+                                          MTL::Size(width * simdgroups, 1, 1));
         } else if (op == Op::Matmul) {
             encoder->dispatchThreadgroups(MTL::Size((count + 15) / 16, (a.p + 7) / 8, 1),
                                           MTL::Size(128, 1, 1));

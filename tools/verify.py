@@ -63,20 +63,24 @@ def reference(checkpoint, packed, prompt, q8):
         return model(torch.tensor([prompt]), use_cache=False).logits[0].numpy()
 
 
-def run(binary, backend, packed, prompt, dump, chunk, block_gdn):
+def run(binary, backend, packed, prompt, dump, chunk, block_gdn, q8_gemv_packed=False):
     cmd = [str(binary.resolve()), str(packed), "--backend", backend,
            "--prefill-chunk", str(chunk), "--logits", str(dump), *map(str, prompt)]
     if block_gdn:
         cmd.append("--gdn-block")
+    if q8_gemv_packed:
+        cmd.append("--q8-gemv-packed")
     subprocess.run(cmd, check=True)
     return np.fromfile(dump, dtype="<f4").reshape(len(prompt), -1)
 
 
-def generate(binary, backend, packed, prompt, chunk, block_gdn):
+def generate(binary, backend, packed, prompt, chunk, block_gdn, q8_gemv_packed=False):
     cmd = [str(binary.resolve()), str(packed), "--backend", backend,
            "--prefill-chunk", str(chunk), "--benchmark", "--generate", "4", *map(str, prompt)]
     if block_gdn:
         cmd.append("--gdn-block")
+    if q8_gemv_packed:
+        cmd.append("--q8-gemv-packed")
     output = subprocess.check_output(cmd, text=True)
     tokens = [int(line) for line in output.splitlines()]
     if len(tokens) != 4:
@@ -107,7 +111,11 @@ def main():
     parser.add_argument("--tokens", nargs="+", type=int, default=[15, 21, 34, 9, 15, 8, 55, 89, 21])
     parser.add_argument("--atol", type=float, default=2e-4)
     parser.add_argument("--rtol", type=float, default=2e-4)
+    parser.add_argument("--q8-gemv-packed", action="store_true")
     args = parser.parse_args()
+    backends = args.backend or (["metal"] if args.q8_gemv_packed else ["cpu"])
+    if args.q8_gemv_packed and (not args.q8 or any(b not in ("metal", "metal-step") for b in backends)):
+        parser.error("--q8-gemv-packed requires --q8 and a Metal backend")
     if (args.q8 or args.both) and args.prefill_chunk > 1:
         parser.error("chunked prefill requires BF16 weights")
     if args.gdn_block and args.prefill_chunk == 1:
@@ -133,12 +141,20 @@ def main():
                 greedy = np.count_nonzero(expected.argmax(axis=-1) == original.argmax(axis=-1))
                 print(f"Q8 drift: max_abs={delta.max():.7g} mean_abs={delta.mean():.7g} "
                       f"greedy={greedy}/{len(expected)}", flush=True)
-            for backend in args.backend or ["cpu"]:
+            for backend in backends:
                 check = f"{label}/{backend}"
                 try:
                     dump = work / "logits.bin"
-                    actual = run(args.binary, backend, packed, args.tokens, dump, args.prefill_chunk, args.gdn_block)
+                    actual = run(args.binary, backend, packed, args.tokens, dump, args.prefill_chunk,
+                                 args.gdn_block, args.q8_gemv_packed)
                     compare(check, actual, expected, args.atol, args.rtol)
+                    if args.q8_gemv_packed:
+                        baseline = run(args.binary, backend, packed, args.tokens, dump, 1, False)
+                        compare(f"{check} packed GEMV vs. original", actual, baseline, args.atol, args.rtol)
+                        greedy = generate(args.binary, backend, packed, args.tokens, 1, False, True)
+                        expected_ids = generate(args.binary, backend, packed, args.tokens, 1, False)
+                        np.testing.assert_array_equal(greedy, expected_ids)
+                        print(f"{check} packed GEMV generated tokens: 4/4 match", flush=True)
                     if args.prefill_chunk > 1:
                         baseline_chunk = args.prefill_chunk if args.gdn_block else 1
                         baseline = run(args.binary, backend, packed, args.tokens, dump, baseline_chunk, False)
