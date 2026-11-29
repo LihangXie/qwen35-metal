@@ -1,0 +1,12 @@
+# 优化日志
+
+这些条目按实现顺序回填自当时的数值验收和实测。Git 历史从当前可验证的源码快照开始。后续每个优化增量新增一个编号条目，在同一提交保留改动、对照配置、正确性验证和原始 benchmark 数据，并同步更新根目录 README 的对比表。
+
+| 步骤 | 增量 |
+|---|---|
+| [000](000-engine-baseline.md) | C++ CPU 和逐算子 Metal 基线 |
+| [001](001-metal-submit.md) | Metal 合并提交 |
+| [002](002-q8.md) | Q8 权重量化 |
+| [003](003-mt-bench.md) | 固定 24 题和性能基线 |
+| [004](004-chunked-prefill.md) | BF16 32-token prefill |
+| [005](005-gdn-block.md) | Gated DeltaNet 块内递推 |
