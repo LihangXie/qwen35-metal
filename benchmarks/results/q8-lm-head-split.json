@@ -1,0 +1,205 @@
+{
+  "dataset": "MT-Bench",
+  "revision": "587d5cfa1609a43d192cedb8441cac3c17db105d",
+  "dataset_sha256": "119565adbab82227089cefdb44c8d7e2cf04dc0a0ec233634c82e7d4e2a944f7",
+  "question_ids": [
+    81,
+    131,
+    140
+  ],
+  "generated_tokens_per_request": 16,
+  "profile_decode": "stages",
+  "q8_gemv_packed": false,
+  "q8_fused_mlp": false,
+  "q8_lm_head_split": true,
+  "backend": "metal",
+  "prefill_chunk": 1,
+  "gdn_block": false,
+  "repeat": 1,
+  "platform": "macOS-26.7.1-arm64-arm-64bit",
+  "groups": [
+    {
+      "model": "weights/qwen35-q8.bin",
+      "weight_bytes": 847875424,
+      "summary": {
+        "ttft_ms": {
+          "mean": 3383.037,
+          "p50": 3240.42,
+          "p95": 6022.464,
+          "p99": 6269.756799999999
+        },
+        "tpot_ms": {
+          "mean": 21.19246666666667,
+          "p50": 21.43733333333333,
+          "p95": 21.706733333333343,
+          "p99": 21.73068000000001
+        },
+        "e2e_ms": {
+          "mean": 3700.924,
+          "p50": 3561.98,
+          "p95": 6348.065,
+          "p99": 6595.717000000001
+        },
+        "process_ms": {
+          "mean": 3827.9642363389335,
+          "p50": 3684.5672500203364,
+          "p95": 6466.167925304035,
+          "p99": 6713.421318662586
+        },
+        "itl_ms": {
+          "mean": 21.19246666666667,
+          "p50": 21.40000000000009,
+          "p95": 21.85200000000041,
+          "p99": 22.142799999999845
+        },
+        "requests": 3,
+        "input_tokens": 577,
+        "output_tokens": 48,
+        "requests_per_s": 0.27020279259990204,
+        "input_tok_s": 51.969003776714494,
+        "output_tok_s": 4.323244681598433,
+        "total_tok_s": 56.292248458312926,
+        "decode_tok_s": 47.18657887865813,
+        "peak_rss_bytes": 37453824,
+        "max_scratch_bytes": 30885984,
+        "decode_profile": {
+          "timing": "gpu_command_buffer",
+          "mode": "stages",
+          "steps": 45,
+          "ms_per_token": {
+            "layer_ms": 17.515444444444444,
+            "lm_head_ms": 2.9107244444444444,
+            "argmax_ms": 0.14622666666666667,
+            "wall_ms": 21.191222222222223
+          },
+          "ops": {}
+        }
+      },
+      "requests": [
+        {
+          "peak_rss_bytes": 37453824,
+          "scratch_bytes": 22986816,
+          "decode_profile": {
+            "timing": "gpu_command_buffer",
+            "mode": "stages",
+            "steps": 15,
+            "layer_ms": 251.072,
+            "lm_head_ms": 43.0625,
+            "argmax_ms": 2.11379,
+            "wall_ms": 306.013,
+            "ops": {}
+          },
+          "input_tokens": 34,
+          "output_tokens": 16,
+          "ttft_ms": 577.111,
+          "itl_ms": [
+            20.68100000000004,
+            20.30099999999993,
+            20.81000000000006,
+            20.400999999999954,
+            20.133000000000038,
+            20.365999999999985,
+            20.182999999999993,
+            20.246999999999957,
+            20.222000000000094,
+            20.251999999999953,
+            20.63499999999999,
+            20.258000000000038,
+            20.351,
+            20.71799999999996,
+            20.493000000000052
+          ],
+          "tpot_ms": 20.4034,
+          "e2e_ms": 883.162,
+          "decode_tok_s": 49.011439269925596,
+          "process_ms": 1024.0907919942401,
+          "question_id": 81,
+          "category": "writing",
+          "trial": 1
+        },
+        {
+          "peak_rss_bytes": 37453824,
+          "scratch_bytes": 26776448,
+          "decode_profile": {
+            "timing": "gpu_command_buffer",
+            "mode": "stages",
+            "steps": 15,
+            "layer_ms": 265.527,
+            "lm_head_ms": 44.8158,
+            "argmax_ms": 2.23162,
+            "wall_ms": 321.554,
+            "ops": {}
+          },
+          "input_tokens": 188,
+          "output_tokens": 16,
+          "ttft_ms": 3240.42,
+          "itl_ms": [
+            21.73999999999978,
+            21.309999999999945,
+            21.300000000000182,
+            21.51000000000022,
+            21.449999999999818,
+            21.38000000000011,
+            21.289999999999964,
+            21.36999999999989,
+            21.409999999999854,
+            21.40000000000009,
+            21.570000000000164,
+            21.259999999999764,
+            21.340000000000146,
+            21.690000000000055,
+            21.539999999999964
+          ],
+          "tpot_ms": 21.43733333333333,
+          "e2e_ms": 3561.98,
+          "decode_tok_s": 46.64759298420202,
+          "process_ms": 3684.5672500203364,
+          "question_id": 131,
+          "category": "extraction",
+          "trial": 1
+        },
+        {
+          "peak_rss_bytes": 37289984,
+          "scratch_bytes": 30885984,
+          "decode_profile": {
+            "timing": "gpu_command_buffer",
+            "mode": "stages",
+            "steps": 15,
+            "layer_ms": 271.596,
+            "lm_head_ms": 43.1043,
+            "argmax_ms": 2.23479,
+            "wall_ms": 326.038,
+            "ops": {}
+          },
+          "input_tokens": 355,
+          "output_tokens": 16,
+          "ttft_ms": 6331.58,
+          "itl_ms": [
+            21.789999999999964,
+            21.75,
+            21.670000000000073,
+            21.789999999999964,
+            21.649999999999636,
+            21.860000000000582,
+            21.81999999999971,
+            21.93000000000029,
+            22.30999999999949,
+            21.660000000000764,
+            21.549999999999272,
+            21.520000000000437,
+            21.449999999999818,
+            21.600000000000364,
+            21.699999999999818
+          ],
+          "tpot_ms": 21.73666666666668,
+          "e2e_ms": 6657.63,
+          "decode_tok_s": 46.00521392424472,
+          "process_ms": 6775.234667002223,
+          "question_id": 140,
+          "category": "extraction",
+          "trial": 1
+        }
+      ]
+    }
+  ]
+}

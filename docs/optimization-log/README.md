@@ -15,3 +15,4 @@
 | [008](008-llama-cpp-reference.md) | llama.cpp 单请求 decode 对照 |
 | [009](009-metal-q8-fused-mlp.md) | Metal Q8 MLP 双投影与 SwiGLU 融合 |
 | [010](010-metal-q8-lm-head-split.md) | Metal Q8 LM head 多 SIMD group 规约 |
+| [011](011-metal-gdn-single.md) | Metal Gated DeltaNet 单 token 并行递推 |

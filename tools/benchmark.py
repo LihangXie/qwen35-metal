@@ -47,11 +47,13 @@ def load_requests(dataset, checkpoint, question_ids=IDS):
 
 
 def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode,
-                q8_gemv_packed=False, q8_fused_mlp=False, q8_lm_head_split=False):
+                q8_gemv_packed=False, q8_fused_mlp=False, q8_lm_head_split=False, gdn_single=False):
     cmd = [str(binary.resolve()), str(model), "--backend", backend, "--benchmark",
            "--prefill-chunk", str(chunk), "--generate", str(OUTPUT_TOKENS), *map(str, ids)]
     if block_gdn:
         cmd.append("--gdn-block")
+    if gdn_single:
+        cmd.append("--gdn-single")
     if profile_mode:
         cmd += ["--profile-decode", profile_mode]
     if q8_gemv_packed:
@@ -147,12 +149,15 @@ def main():
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--output", type=Path, default=Path("build/mt-bench-results.json"))
     parser.add_argument("--gdn-block", action="store_true")
+    parser.add_argument("--gdn-single", action="store_true")
     parser.add_argument("--q8-gemv-packed", action="store_true")
     parser.add_argument("--q8-fused-mlp", action="store_true")
     parser.add_argument("--q8-lm-head-split", action="store_true")
     args = parser.parse_args()
     if args.gdn_block and args.prefill_chunk == 1:
         parser.error("--gdn-block requires --prefill-chunk greater than 1")
+    if args.gdn_single and args.backend == "cpu":
+        parser.error("--gdn-single requires a Metal backend")
     if args.repeat < 1:
         parser.error("--repeat must be positive")
     q8_feature = args.q8_gemv_packed or args.q8_fused_mlp or args.q8_lm_head_split
@@ -174,7 +179,7 @@ def main():
             for question_id, category, ids in requests:
                 row = run_request(args.binary, model, args.backend, ids, args.prefill_chunk,
                                   args.gdn_block, args.profile_decode, args.q8_gemv_packed,
-                                  args.q8_fused_mlp, args.q8_lm_head_split)
+                                  args.q8_fused_mlp, args.q8_lm_head_split, args.gdn_single)
                 row.update(question_id=question_id, category=category, trial=trial + 1)
                 rows.append(row)
                 print(f"{model.stem} {len(rows)}/{len(requests) * args.repeat}: "
@@ -189,7 +194,7 @@ def main():
                   profile_decode=args.profile_decode, q8_gemv_packed=args.q8_gemv_packed,
                   q8_fused_mlp=args.q8_fused_mlp, q8_lm_head_split=args.q8_lm_head_split,
                   backend=args.backend, prefill_chunk=args.prefill_chunk, gdn_block=args.gdn_block,
-                  repeat=args.repeat, platform=platform.platform(), groups=groups)
+                  gdn_single=args.gdn_single, repeat=args.repeat, platform=platform.platform(), groups=groups)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     print(args.output)

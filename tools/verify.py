@@ -63,22 +63,22 @@ def reference(checkpoint, packed, prompt, q8):
         return model(torch.tensor([prompt]), use_cache=False).logits[0].numpy()
 
 
-def run(binary, backend, packed, prompt, dump, chunk, block_gdn, q8_flags=()):
+def run(binary, backend, packed, prompt, dump, chunk, block_gdn, extra_flags=()):
     cmd = [str(binary.resolve()), str(packed), "--backend", backend,
            "--prefill-chunk", str(chunk), "--logits", str(dump), *map(str, prompt)]
     if block_gdn:
         cmd.append("--gdn-block")
-    cmd.extend(q8_flags)
+    cmd.extend(extra_flags)
     subprocess.run(cmd, check=True)
     return np.fromfile(dump, dtype="<f4").reshape(len(prompt), -1)
 
 
-def generate(binary, backend, packed, prompt, chunk, block_gdn, q8_flags=()):
+def generate(binary, backend, packed, prompt, chunk, block_gdn, extra_flags=()):
     cmd = [str(binary.resolve()), str(packed), "--backend", backend,
            "--prefill-chunk", str(chunk), "--benchmark", "--generate", "4", *map(str, prompt)]
     if block_gdn:
         cmd.append("--gdn-block")
-    cmd.extend(q8_flags)
+    cmd.extend(extra_flags)
     output = subprocess.check_output(cmd, text=True)
     tokens = [int(line) for line in output.splitlines()]
     if len(tokens) != 4:
@@ -102,6 +102,7 @@ def main():
     parser.add_argument("--backend", action="append", default=[])
     parser.add_argument("--prefill-chunk", type=int, choices=range(1, 33), default=1)
     parser.add_argument("--gdn-block", action="store_true")
+    parser.add_argument("--gdn-single", action="store_true")
     parser.add_argument("--packed-dir", type=Path, help="retain the validated packed weights")
     precision = parser.add_mutually_exclusive_group()
     precision.add_argument("--q8", action="store_true", help="check Q8 only")
@@ -116,9 +117,12 @@ def main():
     q8_flags = [flag for flag, enabled in (("--q8-gemv-packed", args.q8_gemv_packed),
                                          ("--q8-fused-mlp", args.q8_fused_mlp),
                                          ("--q8-lm-head-split", args.q8_lm_head_split)) if enabled]
-    backends = args.backend or (["metal"] if q8_flags else ["cpu"])
-    if q8_flags and (not args.q8 or any(b not in ("metal", "metal-step") for b in backends)):
-        parser.error("Q8 Metal kernel options require --q8 and a Metal backend")
+    extra_flags = q8_flags + (["--gdn-single"] if args.gdn_single else [])
+    backends = args.backend or (["metal"] if extra_flags else ["cpu"])
+    if extra_flags and any(b not in ("metal", "metal-step") for b in backends):
+        parser.error("Metal kernel options require a Metal backend")
+    if q8_flags and not args.q8:
+        parser.error("Q8 Metal kernel options require --q8")
     if (args.q8 or args.both) and args.prefill_chunk > 1:
         parser.error("chunked prefill requires BF16 weights")
     if args.gdn_block and args.prefill_chunk == 1:
@@ -149,14 +153,17 @@ def main():
                 try:
                     dump = work / "logits.bin"
                     actual = run(args.binary, backend, packed, args.tokens, dump, args.prefill_chunk,
-                                 args.gdn_block, q8_flags)
+                                 args.gdn_block, extra_flags)
                     compare(check, actual, expected, args.atol, args.rtol)
-                    if q8_flags:
-                        variant = " ".join(q8_flags)
-                        baseline = run(args.binary, backend, packed, args.tokens, dump, 1, False)
+                    if extra_flags:
+                        variant = " ".join(extra_flags)
+                        baseline = run(args.binary, backend, packed, args.tokens, dump,
+                                       args.prefill_chunk, args.gdn_block)
                         compare(f"{check} {variant} vs. original", actual, baseline, args.atol, args.rtol)
-                        greedy = generate(args.binary, backend, packed, args.tokens, 1, False, q8_flags)
-                        expected_ids = generate(args.binary, backend, packed, args.tokens, 1, False)
+                        greedy = generate(args.binary, backend, packed, args.tokens,
+                                          args.prefill_chunk, args.gdn_block, extra_flags)
+                        expected_ids = generate(args.binary, backend, packed, args.tokens,
+                                                args.prefill_chunk, args.gdn_block)
                         np.testing.assert_array_equal(greedy, expected_ids)
                         print(f"{check} {variant} generated tokens: 4/4 match", flush=True)
                     if args.prefill_chunk > 1:

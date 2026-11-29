@@ -18,4 +18,15 @@ p="$HOME/project/macOcr/vllm-mlx/.venv/bin/python"
   --question-id 81 --question-id 131 --question-id 140 --output build/q8-lm-head-split.json
 ```
 
-C++ CPU 和 Metal 宿主目标构建通过。CPU BF16/Q8 fixture 回归通过。CPU 映射模拟验证了 32～4096 列的七种形状，覆盖奇数行、部分 SIMD group 和多轮分块。当前执行环境无法创建 Metal 设备，本增量的 shader 编译、GPU 数值和性能待实机验证。
+C++ CPU 和 Metal 宿主目标构建通过。CPU BF16/Q8 fixture 回归通过。CPU 映射模拟验证了 32～4096 列的七种形状，覆盖奇数行、部分 SIMD group 和多轮分块。以下数据由 Apple M4 上的实际运行得到。
+
+## 实机对照
+
+| 3 题，45 个 decode 步 | 原 Q8 | 新 LM head | 变化 |
+|---|---:|---:|---:|
+| LM head（ms/token） | 3.098 | 2.911 | −6.1% |
+| 整步（ms/token） | 21.343 | 21.191 | −0.7% |
+
+两轮使用分段计时，各执行一次。整步每 token 节省 0.15 ms。开关继续保持可选。
+
+[原始 Q8 数据](../../benchmarks/results/q8-lm-head-original.json) · [新 LM head 数据](../../benchmarks/results/q8-lm-head-split.json)

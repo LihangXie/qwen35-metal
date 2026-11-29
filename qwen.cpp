@@ -404,11 +404,11 @@ struct Cpu {
 struct State {
     U x, norm, q, k, v, att, delta, gate, up, cos, sin, scores, keys, values, logits, size;
     U packed_q, attention_gate, mixed, z, beta, decay, delta_gate, history, recurrent;
-    bool block_gdn;
+    bool block_gdn, single_gdn;
     std::vector<float> inv_freq;
 
-    State(const Config& c, U context, U chunk, bool dump, bool block_gdn)
-        : block_gdn(block_gdn), inv_freq(c.rotary / 2) {
+    State(const Config& c, U context, U chunk, bool dump, bool block_gdn, bool single_gdn)
+        : block_gdn(block_gdn), single_gdn(single_gdn), inv_freq(c.rotary / 2) {
         size_t next = 0;
         auto alloc = [&](size_t count) {
             size_t start = next;
@@ -531,9 +531,10 @@ struct State {
                         b.run(Op::Decay, {.out=delta_gate, .x=decay + t * c.linear_vh,
                                           .y=beta + t * c.linear_vh, .w=l.dt, .p=c.linear_vh,
                                           .aux=l.log_a}, c.linear_vh);
-                        b.run(Op::Delta, {.out=att + t * c.linear_v(), .x=qkv, .y=delta_gate, .n=c.linear_kd,
-                                          .p=c.linear_vd, .groups=c.linear_vh / c.linear_kh,
-                                          .stride=c.linear_k(), .aux=state}, c.linear_v());
+                        b.run(single_gdn ? Op::DeltaBlock : Op::Delta,
+                              {.out=att + t * c.linear_v(), .x=qkv, .y=delta_gate, .n=c.linear_kd,
+                               .p=c.linear_vd, .groups=c.linear_vh / c.linear_kh,
+                               .stride=c.linear_k(), .aux=state, .tokens=1}, c.linear_v());
                     }
                 }
                 ++linear_index;
@@ -576,6 +577,7 @@ struct Options {
     bool benchmark = false;
     std::string_view profile_decode;
     bool block_gdn = false;
+    bool single_gdn = false;
     bool q8_gemv_packed = false;
     bool q8_fused_mlp = false;
     bool q8_lm_head_split = false;
@@ -668,7 +670,7 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
 int main(int argc, char** argv) try {
     if (argc < 3) {
         std::cerr << "usage: qwen MODEL [--backend cpu|metal|metal-step] [--generate N] "
-                     "[--eos ID] [--logits FILE] [--benchmark] [--prefill-chunk N] [--gdn-block] "
+                     "[--eos ID] [--logits FILE] [--benchmark] [--prefill-chunk N] [--gdn-block] [--gdn-single] "
                      "[--q8-gemv-packed] [--q8-fused-mlp] [--q8-lm-head-split] [--profile-decode stages|ops] TOKEN...\n";
         return 2;
     }
@@ -685,6 +687,10 @@ int main(int argc, char** argv) try {
         }
         if (arg == "--gdn-block") {
             options.block_gdn = true;
+            continue;
+        }
+        if (arg == "--gdn-single") {
+            options.single_gdn = true;
             continue;
         }
         if (arg == "--q8-gemv-packed") {
@@ -741,9 +747,11 @@ int main(int argc, char** argv) try {
     U chunk = std::min<U>(options.prefill_chunk, static_cast<U>(options.prompt.size()));
     if (options.block_gdn && options.prefill_chunk == 1)
         throw std::runtime_error("--gdn-block requires --prefill-chunk greater than 1");
-    if (options.block_gdn && options.backend != "cpu" && model.c.linear_kd != 128)
+    if (options.single_gdn && options.backend != "metal" && options.backend != "metal-step")
+        throw std::runtime_error("--gdn-single requires a Metal backend");
+    if ((options.block_gdn || options.single_gdn) && options.backend != "cpu" && model.c.linear_kd != 128)
         throw std::runtime_error("Metal Gated DeltaNet block kernel requires 128 key channels");
-    State state(model.c, context, chunk, options.logits != nullptr, options.block_gdn);
+    State state(model.c, context, chunk, options.logits != nullptr, options.block_gdn, options.single_gdn);
     if (options.backend == "cpu") {
         Cpu backend(model, state.size);
         infer(backend, model, state, options, context);

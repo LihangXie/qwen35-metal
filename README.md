@@ -107,6 +107,12 @@ Metal Q8 可用 `--q8-fused-mlp` 将 gate 投影、up 投影和 SwiGLU 合为一
 
 [实现与验收命令](docs/optimization-log/010-metal-q8-lm-head-split.md)
 
+3 题、45 个 decode 步的分段对照中，LM head 从 3.10 降到 2.91 ms/token，整步从 21.34 降到 21.19 ms/token。
+
+### Metal 单 token DeltaNet
+
+`--gdn-single` 将并行状态递推用于单 token，支持模型现有的 Q8 和 BF16 Metal 路径。实机性能待测。[改动与验收](docs/optimization-log/011-metal-gdn-single.md)
+
 ## 优化日志
 
 [按步骤阅读实现、数值验收和性能增量](docs/optimization-log/README.md)。
