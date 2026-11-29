@@ -111,7 +111,7 @@ Metal Q8 可用 `--q8-fused-mlp` 将 gate 投影、up 投影和 SwiGLU 合为一
 
 ### Metal 单 token DeltaNet
 
-`--gdn-single` 将并行状态递推用于单 token，支持模型现有的 Q8 和 BF16 Metal 路径。实机性能待测。[改动与验收](docs/optimization-log/011-metal-gdn-single.md)
+`--gdn-single` 将并行状态递推用于单 token，支持模型现有的 Q8 和 BF16 Metal 路径。三题实测中，模型层从 17.46 降到 17.37 ms/token，整步从 21.34 升到 21.87 ms/token。开关保持可选。[改动与验收](docs/optimization-log/011-metal-gdn-single.md)
 
 ## 优化日志
 
