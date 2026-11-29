@@ -10,3 +10,4 @@
 | [003](003-mt-bench.md) | 固定 24 题和性能基线 |
 | [004](004-chunked-prefill.md) | BF16 32-token prefill |
 | [005](005-gdn-block.md) | Gated DeltaNet 块内递推 |
+| [006](006-decode-profiling.md) | Decode 分段及算子计时 |

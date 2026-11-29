@@ -16,6 +16,8 @@ struct Metal {
     MTL::CommandBuffer* command = nullptr;
     MTL::ComputeCommandEncoder* encoder = nullptr;
     bool step;
+    DecodeProfile* profile = nullptr;
+    bool lm_head = false;
 
     Metal(const Model& model, U size, bool step)
         : pool(NS::TransferPtr(NS::AutoreleasePool::alloc()->init())),
@@ -73,24 +75,40 @@ struct Metal {
         encoder->setBuffer(scratch.get(), 0, 0);
         encoder->setBuffer(weights.get(), 0, 1);
     }
-    void submit() {
+    void submit(Op op = Op::Count) {
         encoder->endEncoding();
         command->commit();
         command->waitUntilCompleted();
         if (command->status() != MTL::CommandBufferStatusCompleted)
             fail("Metal command failed", command->error());
+        if (profile) {
+            double start = command->GPUStartTime(), end = command->GPUEndTime();
+            if (!(start > 0 && end >= start))
+                throw std::runtime_error("Metal GPU command timestamps unavailable");
+            profile->add(op, lm_head, (end - start) * 1000);
+        }
     }
+    bool submit_per_op() const { return step || (profile && profile->per_op); }
+
     void begin() {
         token_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-        if (!step) open_command();
+        lm_head = false;
+        if (!submit_per_op()) open_command();
+    }
+    void begin_lm_head() {
+        if (!submit_per_op()) {
+            submit();
+            open_command();
+        }
+        lm_head = true;
     }
     void end() {
-        if (!step) submit();
+        if (!submit_per_op()) submit();
         token_pool = {};
     }
 
     void run(Op op, Args a, U count) {
-        if (step) open_command();
+        if (submit_per_op()) open_command();
         auto* pipeline = pipes[size_t(op)].get();
         a.count = count;
         encoder->setComputePipelineState(pipeline);
@@ -111,7 +129,7 @@ struct Metal {
         } else {
             encoder->dispatchThreads(MTL::Size(count, 1, 1), MTL::Size(width, 1, 1));
         }
-        if (step) submit();
+        if (submit_per_op()) submit(op);
         else encoder->memoryBarrier(MTL::BarrierScopeBuffers);
     }
 };

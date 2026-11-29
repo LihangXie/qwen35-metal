@@ -21,7 +21,7 @@ IDS = (81, 85, 88, 91, 98, 99, 104, 107, 108, 116, 117, 120,
 OUTPUT_TOKENS = 16
 
 
-def load_requests(dataset, checkpoint):
+def load_requests(dataset, checkpoint, question_ids=IDS):
     if dataset.exists():
         data = dataset.read_bytes()
     else:
@@ -35,7 +35,7 @@ def load_requests(dataset, checkpoint):
     questions = {row["question_id"]: row for row in map(json.loads, data.splitlines())}
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
     requests = []
-    for question_id in IDS:
+    for question_id in question_ids:
         entry = questions[question_id]
         text = tokenizer.apply_chat_template(
             [{"role": "user", "content": entry["turns"][0]}],
@@ -46,11 +46,13 @@ def load_requests(dataset, checkpoint):
     return requests
 
 
-def run_request(binary, model, backend, ids, chunk, block_gdn):
+def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode):
     cmd = [str(binary.resolve()), str(model), "--backend", backend, "--benchmark",
            "--prefill-chunk", str(chunk), "--generate", str(OUTPUT_TOKENS), *map(str, ids)]
     if block_gdn:
         cmd.append("--gdn-block")
+    if profile_mode:
+        cmd += ["--profile-decode", profile_mode]
     start = time.perf_counter()
     result = subprocess.run(cmd, capture_output=True, text=True)
     process_ms = (time.perf_counter() - start) * 1000
@@ -67,6 +69,14 @@ def run_request(binary, model, backend, ids, chunk, block_gdn):
     gaps = [end - begin for begin, end in zip(marks, marks[1:])]
     if marks[0] <= 0 or any(gap <= 0 for gap in gaps):
         raise ValueError("invalid time measurements")
+    if profile_mode:
+        profile_line = next((line[8:] for line in result.stderr.splitlines() if line.startswith("PROFILE ")), None)
+        if profile_line is None:
+            raise ValueError("engine did not emit decode profiling data; rebuild it")
+        profile = json.loads(profile_line)
+        if profile["steps"] != len(gaps) or profile["mode"] != profile_mode:
+            raise ValueError("decode profile does not match generated token count or requested mode")
+        values["decode_profile"] = profile
     return dict(values, input_tokens=len(ids), output_tokens=len(tokens),
                 ttft_ms=marks[0], itl_ms=gaps, tpot_ms=statistics.mean(gaps), e2e_ms=marks[-1],
                 decode_tok_s=1000 * len(gaps) / sum(gaps), process_ms=process_ms)
@@ -101,6 +111,19 @@ def summarize(rows):
         peak_rss_bytes=max(row["peak_rss_bytes"] for row in rows),
         max_scratch_bytes=max(row["scratch_bytes"] for row in rows),
     )
+    if "decode_profile" in rows[0]:
+        profiles = [row["decode_profile"] for row in rows]
+        steps = sum(p["steps"] for p in profiles)
+        metrics = {k: sum(p[k] for p in profiles) / steps
+                   for k in ("layer_ms", "lm_head_ms", "argmax_ms", "wall_ms")}
+        ops = {}
+        for p in profiles:
+            for name, stat in p["ops"].items():
+                total = ops.setdefault(name, dict(calls=0, ms_per_token=0))
+                total["calls"] += stat["calls"]
+                total["ms_per_token"] += stat["ms"] / steps
+        result["decode_profile"] = dict(timing=profiles[0]["timing"], mode=profiles[0]["mode"],
+                                        steps=steps, ms_per_token=metrics, ops=ops)
     return result
 
 
@@ -112,6 +135,8 @@ def main():
     parser.add_argument("--backend", choices=("metal", "metal-step", "cpu"), default="metal")
     parser.add_argument("--model", type=Path, action="append", help="repeat for multiple weight files")
     parser.add_argument("--prefill-chunk", type=int, choices=range(1, 33), default=1)
+    parser.add_argument("--question-id", type=int, action="append", choices=IDS)
+    parser.add_argument("--profile-decode", choices=("stages", "ops"))
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--output", type=Path, default=Path("build/mt-bench-results.json"))
     parser.add_argument("--gdn-block", action="store_true")
@@ -123,13 +148,17 @@ def main():
     models = args.model or [Path("weights/qwen35-bf16.bin"), Path("weights/qwen35-q8.bin")]
     if args.prefill_chunk > 1 and not args.model:
         parser.error("select BF16 weights explicitly with --model for chunked prefill")
-    requests = load_requests(args.dataset, args.checkpoint)
+    if args.profile_decode and args.backend == "metal-step":
+        parser.error("decode profiling uses cpu or metal")
+    question_ids = tuple(dict.fromkeys(args.question_id)) if args.question_id else IDS
+    requests = load_requests(args.dataset, args.checkpoint, question_ids)
     groups = []
     for model in models:
         rows = []
         for trial in range(args.repeat):
             for question_id, category, ids in requests:
-                row = run_request(args.binary, model, args.backend, ids, args.prefill_chunk, args.gdn_block)
+                row = run_request(args.binary, model, args.backend, ids, args.prefill_chunk,
+                                  args.gdn_block, args.profile_decode)
                 row.update(question_id=question_id, category=category, trial=trial + 1)
                 rows.append(row)
                 print(f"{model.stem} {len(rows)}/{len(requests) * args.repeat}: "
@@ -140,7 +169,8 @@ def main():
                            summary=summary, requests=rows))
         print(json.dumps(summary, indent=2), flush=True)
     report = dict(dataset="MT-Bench", revision=REVISION, dataset_sha256=DATASET_SHA256,
-                  question_ids=IDS, generated_tokens_per_request=OUTPUT_TOKENS,
+                  question_ids=question_ids, generated_tokens_per_request=OUTPUT_TOKENS,
+                  profile_decode=args.profile_decode,
                   backend=args.backend, prefill_chunk=args.prefill_chunk, gdn_block=args.gdn_block,
                   repeat=args.repeat, platform=platform.platform(), groups=groups)
     args.output.parent.mkdir(parents=True, exist_ok=True)

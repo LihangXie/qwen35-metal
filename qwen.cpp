@@ -136,6 +136,53 @@ struct Model {
 };
 
 enum class Op { Embed, Matvec, Norm, Rope, Copy, Scores, Softmax, Context, Add, SwiGLU, SigmoidGate, Conv, L2, Decay, Delta, Matmul, DeltaBlock, Count };
+using Clock = std::chrono::steady_clock;
+
+static double elapsed_ms(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+struct DecodeProfile {
+    bool per_op;
+    U steps = 0;
+    double layers_ms = 0, lm_head_ms = 0, argmax_ms = 0, wall_ms = 0;
+    std::array<double, size_t(Op::Count)> op_ms{};
+    std::array<U, size_t(Op::Count)> op_calls{};
+
+    void add(Op op, bool lm_head, double ms) {
+        if (lm_head) {
+            lm_head_ms += ms;
+        } else {
+            layers_ms += ms;
+            if (per_op && op != Op::Count) {
+                op_ms[size_t(op)] += ms;
+                ++op_calls[size_t(op)];
+            }
+        }
+    }
+
+    void print(bool metal) const {
+        constexpr const char* names[] = {
+            "embed", "gemv", "norm", "rope", "copy", "scores", "softmax", "context",
+            "add", "swiglu", "sigmoid_gate", "conv", "l2", "decay", "delta", "gemm", "delta_block"
+        };
+        static_assert(std::size(names) == size_t(Op::Count));
+        std::cerr << "PROFILE {\"timing\":\"" << (metal ? "gpu_command_buffer" : "cpu_clock")
+                  << "\",\"mode\":\"" << (per_op ? "ops" : "stages") << "\",\"steps\":" << steps
+                  << ",\"layer_ms\":" << layers_ms << ",\"lm_head_ms\":" << lm_head_ms
+                  << ",\"argmax_ms\":" << argmax_ms << ",\"wall_ms\":" << wall_ms
+                  << ",\"ops\":{";
+        bool first = true;
+        for (size_t i = 0; i < op_calls.size(); ++i) {
+            if (!op_calls[i]) continue;
+            std::cerr << (first ? "" : ",") << '"' << names[i] << "\":{\"calls\":" << op_calls[i]
+                      << ",\"ms\":" << op_ms[i] << "}";
+            first = false;
+        }
+        std::cerr << "}}\n";
+    }
+};
+
 // Scratch offsets are in floats, weight offsets in bytes.
 struct Args {
     U out = 0, x = 0, y = 0, w = 0, n = 0, count = 0, p = 0, groups = 0, stride = 0;
@@ -161,12 +208,25 @@ static float silu(float x) { return x / (1.0f + std::exp(-x)); }
 struct Cpu {
     const Model& model;
     std::vector<float> scratch;
+    DecodeProfile* profile = nullptr;
+    bool lm_head = false;
     Cpu(const Model& model, U size) : model(model), scratch(size) {}
     float* data() { return scratch.data(); }
-    void begin() {}
+    void begin() { lm_head = false; }
+    void begin_lm_head() { lm_head = true; }
     void end() {}
 
     void run(Op op, Args a, U count) {
+        if (profile) {
+            auto start = Clock::now();
+            run_op(op, a, count);
+            profile->add(op, lm_head, elapsed_ms(start));
+        } else {
+            run_op(op, a, count);
+        }
+    }
+
+    void run_op(Op op, Args a, U count) {
         float* out = data() + a.out;
         const float* x = data() + a.x;
         const float* y = data() + a.y;
@@ -324,7 +384,7 @@ struct Cpu {
                 step.out += t * count;
                 step.x += t * (2 * a.stride + count);
                 step.y += t * 2 * (count / a.p);
-                run(Op::Delta, step, count);
+                run_op(Op::Delta, step, count);
             }
             break;
         case Op::Count:
@@ -488,6 +548,7 @@ struct State {
         if (output) {
             for (U t = dump ? 0 : count - 1; t < count; ++t) {
                 rms(norm, x + t * c.dim, model.norm, 1, c.dim);
+                if (b.profile) b.begin_lm_head();
                 mv(logits + (dump ? t * c.vocab : 0), norm, model.embedding, c.vocab, c.dim);
             }
         }
@@ -501,6 +562,7 @@ struct Options {
     U eos = 248046;
     const char* logits = nullptr;
     bool benchmark = false;
+    std::string_view profile_decode;
     bool block_gdn = false;
     U prefill_chunk = 1;
     std::vector<U> prompt;
@@ -524,6 +586,7 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
     auto reset = [&] { std::fill(b.data() + s.history, b.data() + s.size, 0.0f); };
     reset();
     std::vector<double> token_ms;
+    DecodeProfile profile{.per_op=o.profile_decode == "ops"};
     if (o.benchmark) {
         size_t warmup = std::min<size_t>(o.prefill_chunk, o.prompt.size());
         s.forward(b, model, std::span(o.prompt).first(warmup), 0, context, true);
@@ -539,6 +602,8 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
             tokens = std::span(o.prompt).subspan(pos, std::min<size_t>(o.prefill_chunk, o.prompt.size() - pos));
         U next = pos + static_cast<U>(tokens.size());
         bool last_prompt = next >= o.prompt.size();
+        b.profile = !o.profile_decode.empty() && pos >= o.prompt.size() ? &profile : nullptr;
+        auto decode_start = b.profile ? Clock::now() : Clock::time_point{};
         s.forward(b, model, tokens, pos, context, last_prompt || o.logits, o.logits != nullptr);
         pos = next;
         const float* logits = b.data() + s.logits;
@@ -548,7 +613,14 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
             logits += (tokens.size() - 1) * model.c.vocab;
         }
         if (last_prompt && pos < context) {
+            auto argmax_start = b.profile ? Clock::now() : Clock::time_point{};
             token = static_cast<U>(std::max_element(logits, logits + model.c.vocab) - logits);
+            if (b.profile) {
+                auto end = Clock::now();
+                profile.argmax_ms += std::chrono::duration<double, std::milli>(end - argmax_start).count();
+                profile.wall_ms += std::chrono::duration<double, std::milli>(end - decode_start).count();
+                ++profile.steps;
+            }
             if (o.benchmark) {
                 std::chrono::duration<double, std::milli> delay = std::chrono::steady_clock::now() - start;
                 token_ms.push_back(delay.count());
@@ -563,6 +635,7 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
     }
     std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
     std::cerr << o.backend << ": " << elapsed.count() << " s\n";
+    if (!o.profile_decode.empty()) profile.print(o.backend == "metal");
     if (o.benchmark) {
         rusage usage{};
         auto rss = getrusage(RUSAGE_SELF, &usage) == 0 ? uint64_t(usage.ru_maxrss) : 0;
@@ -580,7 +653,7 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
 int main(int argc, char** argv) try {
     if (argc < 3) {
         std::cerr << "usage: qwen MODEL [--backend cpu|metal|metal-step] [--generate N] "
-                     "[--eos ID] [--logits FILE] [--benchmark] [--prefill-chunk N] [--gdn-block] TOKEN...\n";
+                     "[--eos ID] [--logits FILE] [--benchmark] [--prefill-chunk N] [--gdn-block] [--profile-decode stages|ops] TOKEN...\n";
         return 2;
     }
     Options options;
@@ -602,6 +675,7 @@ int main(int argc, char** argv) try {
         if (arg == "--backend") options.backend = argv[i];
         else if (arg == "--generate") options.generate = number(argv[i]);
         else if (arg == "--prefill-chunk") options.prefill_chunk = number(argv[i]);
+        else if (arg == "--profile-decode") options.profile_decode = argv[i];
         else if (arg == "--eos") options.eos = number(argv[i]);
         else if (arg == "--logits") options.logits = argv[i];
         else throw std::runtime_error("unknown option: " + std::string(arg));
@@ -612,6 +686,10 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("model and logits paths must differ");
     Model model(argv[1]);
     if (options.prompt.empty()) throw std::runtime_error("at least one token is required");
+    if (!options.profile_decode.empty() && (options.profile_decode != "stages" && options.profile_decode != "ops"))
+        throw std::runtime_error("decode profiling mode must be stages or ops");
+    if (!options.profile_decode.empty() && (!options.benchmark || options.backend == "metal-step"))
+        throw std::runtime_error("decode profiling requires --benchmark and the cpu or metal backend");
     if (options.benchmark && (options.generate < 2 || options.logits))
         throw std::runtime_error("--benchmark requires at least two generated tokens and no logits dump");
     if (options.prompt.size() + size_t(options.generate) > model.c.context)

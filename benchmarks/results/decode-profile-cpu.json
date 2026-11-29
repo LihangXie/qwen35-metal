@@ -1,0 +1,463 @@
+{
+  "dataset": "MT-Bench",
+  "revision": "587d5cfa1609a43d192cedb8441cac3c17db105d",
+  "dataset_sha256": "119565adbab82227089cefdb44c8d7e2cf04dc0a0ec233634c82e7d4e2a944f7",
+  "question_ids": [
+    81
+  ],
+  "generated_tokens_per_request": 16,
+  "profile_decode": "ops",
+  "backend": "cpu",
+  "prefill_chunk": 1,
+  "gdn_block": false,
+  "repeat": 1,
+  "platform": "macOS-26.7.1-arm64-arm-64bit",
+  "groups": [
+    {
+      "model": "weights/qwen35-bf16.bin",
+      "weight_bytes": 1505783136,
+      "summary": {
+        "ttft_ms": {
+          "mean": 8689.34,
+          "p50": 8689.34,
+          "p95": 8689.34,
+          "p99": 8689.34
+        },
+        "tpot_ms": {
+          "mean": 368.7373333333333,
+          "p50": 368.7373333333333,
+          "p95": 368.7373333333333,
+          "p99": 368.7373333333333
+        },
+        "e2e_ms": {
+          "mean": 14220.4,
+          "p50": 14220.4,
+          "p95": 14220.4,
+          "p99": 14220.4
+        },
+        "process_ms": {
+          "mean": 17212.572249991354,
+          "p50": 17212.572249991354,
+          "p95": 17212.572249991354,
+          "p99": 17212.572249991354
+        },
+        "itl_ms": {
+          "mean": 368.7373333333333,
+          "p50": 364.40000000000146,
+          "p95": 386.35999999999984,
+          "p99": 390.9520000000003
+        },
+        "requests": 1,
+        "input_tokens": 34,
+        "output_tokens": 16,
+        "requests_per_s": 0.07032150994346151,
+        "input_tok_s": 2.3909313380776913,
+        "output_tok_s": 1.1251441590953841,
+        "total_tok_s": 3.5160754971730754,
+        "decode_tok_s": 2.71195756328805,
+        "peak_rss_bytes": 1530232832,
+        "max_scratch_bytes": 22986816,
+        "decode_profile": {
+          "timing": "cpu_clock",
+          "mode": "ops",
+          "steps": 15,
+          "ms_per_token": {
+            "layer_ms": 249.91266666666667,
+            "lm_head_ms": 118.67666666666668,
+            "argmax_ms": 0.12909733333333334,
+            "wall_ms": 368.73400000000004
+          },
+          "ops": {
+            "embed": {
+              "calls": 15,
+              "ms_per_token": 0.00038333333333333334
+            },
+            "gemv": {
+              "calls": 2790,
+              "ms_per_token": 242.65533333333332
+            },
+            "norm": {
+              "calls": 1185,
+              "ms_per_token": 0.112746
+            },
+            "rope": {
+              "calls": 180,
+              "ms_per_token": 0.0019616
+            },
+            "copy": {
+              "calls": 360,
+              "ms_per_token": 0.019006266666666667
+            },
+            "scores": {
+              "calls": 90,
+              "ms_per_token": 0.16454466666666667
+            },
+            "softmax": {
+              "calls": 90,
+              "ms_per_token": 0.0040114
+            },
+            "context": {
+              "calls": 90,
+              "ms_per_token": 0.168472
+            },
+            "add": {
+              "calls": 720,
+              "ms_per_token": 0.005787266666666666
+            },
+            "swiglu": {
+              "calls": 360,
+              "ms_per_token": 0.097944
+            },
+            "sigmoid_gate": {
+              "calls": 90,
+              "ms_per_token": 0.013691199999999999
+            },
+            "conv": {
+              "calls": 270,
+              "ms_per_token": 0.36663066666666666
+            },
+            "l2": {
+              "calls": 270,
+              "ms_per_token": 0.02217526666666667
+            },
+            "decay": {
+              "calls": 270,
+              "ms_per_token": 0.004586066666666667
+            },
+            "delta": {
+              "calls": 270,
+              "ms_per_token": 6.27574
+            }
+          }
+        }
+      },
+      "requests": [
+        {
+          "peak_rss_bytes": 1530232832,
+          "scratch_bytes": 22986816,
+          "decode_profile": {
+            "timing": "cpu_clock",
+            "mode": "ops",
+            "steps": 15,
+            "layer_ms": 3748.69,
+            "lm_head_ms": 1780.15,
+            "argmax_ms": 1.93646,
+            "wall_ms": 5531.01,
+            "ops": {
+              "embed": {
+                "calls": 15,
+                "ms": 0.00575
+              },
+              "gemv": {
+                "calls": 2790,
+                "ms": 3639.83
+              },
+              "norm": {
+                "calls": 1185,
+                "ms": 1.69119
+              },
+              "rope": {
+                "calls": 180,
+                "ms": 0.029424
+              },
+              "copy": {
+                "calls": 360,
+                "ms": 0.285094
+              },
+              "scores": {
+                "calls": 90,
+                "ms": 2.46817
+              },
+              "softmax": {
+                "calls": 90,
+                "ms": 0.060171
+              },
+              "context": {
+                "calls": 90,
+                "ms": 2.52708
+              },
+              "add": {
+                "calls": 720,
+                "ms": 0.086809
+              },
+              "swiglu": {
+                "calls": 360,
+                "ms": 1.46916
+              },
+              "sigmoid_gate": {
+                "calls": 90,
+                "ms": 0.205368
+              },
+              "conv": {
+                "calls": 270,
+                "ms": 5.49946
+              },
+              "l2": {
+                "calls": 270,
+                "ms": 0.332629
+              },
+              "decay": {
+                "calls": 270,
+                "ms": 0.068791
+              },
+              "delta": {
+                "calls": 270,
+                "ms": 94.1361
+              }
+            }
+          },
+          "input_tokens": 34,
+          "output_tokens": 16,
+          "ttft_ms": 8689.34,
+          "itl_ms": [
+            373.9599999999991,
+            360.52000000000044,
+            356.5400000000009,
+            381.7399999999998,
+            392.10000000000036,
+            379.39999999999964,
+            364.1999999999989,
+            359.10000000000036,
+            383.89999999999964,
+            364.40000000000146,
+            356.89999999999964,
+            366.0,
+            358.6999999999989,
+            359.0,
+            374.60000000000036
+          ],
+          "tpot_ms": 368.7373333333333,
+          "e2e_ms": 14220.4,
+          "decode_tok_s": 2.71195756328805,
+          "process_ms": 17212.572249991354,
+          "question_id": 81,
+          "category": "writing",
+          "trial": 1
+        }
+      ]
+    },
+    {
+      "model": "weights/qwen35-q8.bin",
+      "weight_bytes": 847875424,
+      "summary": {
+        "ttft_ms": {
+          "mean": 12146.8,
+          "p50": 12146.8,
+          "p95": 12146.8,
+          "p99": 12146.8
+        },
+        "tpot_ms": {
+          "mean": 507.23333333333335,
+          "p50": 507.23333333333335,
+          "p95": 507.23333333333335,
+          "p99": 507.23333333333335
+        },
+        "e2e_ms": {
+          "mean": 19755.3,
+          "p50": 19755.3,
+          "p95": 19755.3,
+          "p99": 19755.3
+        },
+        "process_ms": {
+          "mean": 21506.8504170049,
+          "p50": 21506.8504170049,
+          "p95": 21506.8504170049,
+          "p99": 21506.8504170049
+        },
+        "itl_ms": {
+          "mean": 507.23333333333335,
+          "p50": 506.59999999999854,
+          "p95": 516.3900000000007,
+          "p99": 521.0379999999992
+        },
+        "requests": 1,
+        "input_tokens": 34,
+        "output_tokens": 16,
+        "requests_per_s": 0.05061932747161522,
+        "input_tok_s": 1.7210571340349174,
+        "output_tok_s": 0.8099092395458435,
+        "total_tok_s": 2.530966373580761,
+        "decode_tok_s": 1.9714792666097127,
+        "peak_rss_bytes": 872300544,
+        "max_scratch_bytes": 22986816,
+        "decode_profile": {
+          "timing": "cpu_clock",
+          "mode": "ops",
+          "steps": 15,
+          "ms_per_token": {
+            "layer_ms": 338.4133333333333,
+            "lm_head_ms": 168.676,
+            "argmax_ms": 0.12391933333333333,
+            "wall_ms": 507.228
+          },
+          "ops": {
+            "embed": {
+              "calls": 15,
+              "ms_per_token": 0.0005972666666666667
+            },
+            "gemv": {
+              "calls": 2790,
+              "ms_per_token": 331.1406666666666
+            },
+            "norm": {
+              "calls": 1185,
+              "ms_per_token": 0.111564
+            },
+            "rope": {
+              "calls": 180,
+              "ms_per_token": 0.0020224666666666664
+            },
+            "copy": {
+              "calls": 360,
+              "ms_per_token": 0.021880533333333334
+            },
+            "scores": {
+              "calls": 90,
+              "ms_per_token": 0.16903600000000002
+            },
+            "softmax": {
+              "calls": 90,
+              "ms_per_token": 0.004064
+            },
+            "context": {
+              "calls": 90,
+              "ms_per_token": 0.17533066666666666
+            },
+            "add": {
+              "calls": 720,
+              "ms_per_token": 0.005277266666666666
+            },
+            "swiglu": {
+              "calls": 360,
+              "ms_per_token": 0.098456
+            },
+            "sigmoid_gate": {
+              "calls": 90,
+              "ms_per_token": 0.013780266666666667
+            },
+            "conv": {
+              "calls": 270,
+              "ms_per_token": 0.37289733333333336
+            },
+            "l2": {
+              "calls": 270,
+              "ms_per_token": 0.022905333333333333
+            },
+            "decay": {
+              "calls": 270,
+              "ms_per_token": 0.005103066666666667
+            },
+            "delta": {
+              "calls": 270,
+              "ms_per_token": 6.269633333333333
+            }
+          }
+        }
+      },
+      "requests": [
+        {
+          "peak_rss_bytes": 872300544,
+          "scratch_bytes": 22986816,
+          "decode_profile": {
+            "timing": "cpu_clock",
+            "mode": "ops",
+            "steps": 15,
+            "layer_ms": 5076.2,
+            "lm_head_ms": 2530.14,
+            "argmax_ms": 1.85879,
+            "wall_ms": 7608.42,
+            "ops": {
+              "embed": {
+                "calls": 15,
+                "ms": 0.008959
+              },
+              "gemv": {
+                "calls": 2790,
+                "ms": 4967.11
+              },
+              "norm": {
+                "calls": 1185,
+                "ms": 1.67346
+              },
+              "rope": {
+                "calls": 180,
+                "ms": 0.030337
+              },
+              "copy": {
+                "calls": 360,
+                "ms": 0.328208
+              },
+              "scores": {
+                "calls": 90,
+                "ms": 2.53554
+              },
+              "softmax": {
+                "calls": 90,
+                "ms": 0.06096
+              },
+              "context": {
+                "calls": 90,
+                "ms": 2.62996
+              },
+              "add": {
+                "calls": 720,
+                "ms": 0.079159
+              },
+              "swiglu": {
+                "calls": 360,
+                "ms": 1.47684
+              },
+              "sigmoid_gate": {
+                "calls": 90,
+                "ms": 0.206704
+              },
+              "conv": {
+                "calls": 270,
+                "ms": 5.59346
+              },
+              "l2": {
+                "calls": 270,
+                "ms": 0.34358
+              },
+              "decay": {
+                "calls": 270,
+                "ms": 0.076546
+              },
+              "delta": {
+                "calls": 270,
+                "ms": 94.0445
+              }
+            }
+          },
+          "input_tokens": 34,
+          "output_tokens": 16,
+          "ttft_ms": 12146.8,
+          "itl_ms": [
+            505.90000000000146,
+            507.7999999999993,
+            503.10000000000036,
+            502.10000000000036,
+            509.0,
+            522.1999999999989,
+            509.0,
+            507.8000000000011,
+            506.09999999999854,
+            502.5,
+            502.0,
+            503.5,
+            513.9000000000015,
+            507.0,
+            506.59999999999854
+          ],
+          "tpot_ms": 507.23333333333335,
+          "e2e_ms": 19755.3,
+          "decode_tok_s": 1.9714792666097127,
+          "process_ms": 21506.8504170049,
+          "question_id": 81,
+          "category": "writing",
+          "trial": 1
+        }
+      ]
+    }
+  ]
+}

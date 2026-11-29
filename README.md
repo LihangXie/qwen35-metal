@@ -66,6 +66,10 @@ python3 tools/benchmark.py --model weights/qwen35-bf16.bin --prefill-chunk 32 --
   --output build/mt-bench-bf16-gdn-block.json
 ```
 
+### Decode profiling
+
+[分段及逐算子计时](docs/optimization-log/006-decode-profiling.md)覆盖模型层、LM head 和 CPU argmax。使用 `--profile-decode stages|ops`，可用 `--question-id` 选择已固定的 MT-Bench 题目。
+
 ## 优化日志
 
 [按步骤阅读实现、数值验收和性能增量](docs/optimization-log/README.md)。
