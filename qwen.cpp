@@ -1,0 +1,647 @@
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+using U = uint32_t;
+constexpr U max_prefill_chunk = 32;
+
+struct Mapping {
+    const uint8_t* data;
+    size_t size;
+    size_t mapped;
+    explicit Mapping(const char* path) {
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) throw std::runtime_error(std::string("cannot open ") + path);
+        struct stat st{};
+        if (fstat(fd, &st) || st.st_size < 64) {
+            close(fd);
+            throw std::runtime_error("invalid model file");
+        }
+        size = st.st_size;
+        size_t page = getpagesize();
+        mapped = (size + page - 1) / page * page;
+        void* ptr = mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (ptr == MAP_FAILED) throw std::runtime_error("mmap failed");
+        data = static_cast<const uint8_t*>(ptr);
+    }
+    ~Mapping() { munmap(const_cast<uint8_t*>(data), mapped); }
+    Mapping(const Mapping&) = delete;
+    Mapping& operator=(const Mapping&) = delete;
+};
+
+struct Config {
+    U dim, ff, layers, heads, kv_heads, head, vocab, context, q8;
+    U rotary, linear_kh, linear_vh, linear_kd, linear_vd, conv, full_mask;
+    float eps, theta;
+    bool full(U layer) const { return (full_mask >> layer) & 1; }
+    U linear_k() const { return linear_kh * linear_kd; }
+    U linear_v() const { return linear_vh * linear_vd; }
+    U mixed() const { return 2 * linear_k() + linear_v(); }
+    U qdim() const { return heads * head; }
+    U kvdim() const { return kv_heads * head; }
+};
+static_assert(sizeof(Config) == 72);
+
+struct Layer {
+    U input, q, k, v, qnorm, knorm, o, post, gate, up, down;
+    U mixed, z, beta, decay, conv, dt, log_a, delta_norm;
+};
+
+struct Model {
+    Mapping file;
+    Config c{};
+    U embedding, norm;
+    std::vector<Layer> layers;
+
+    explicit Model(const char* path) : file(path) {
+        if (file.size < 96 || file.size > UINT32_MAX || std::memcmp(file.data, "QW35TX01", 8))
+            throw std::runtime_error("expected a QW35TX01 text weight file");
+        std::memcpy(&c, file.data + 8, sizeof(c));
+        if (!c.dim || c.dim > 4096 || !c.ff || c.ff > 16384 ||
+            !c.layers || c.layers > 32 || !c.heads || c.heads > 32 ||
+            !c.kv_heads || c.heads % c.kv_heads || !c.head || c.head > 256 ||
+            !c.rotary || c.rotary > c.head || c.rotary % 2 ||
+            !c.linear_kh || !c.linear_vh || c.linear_vh > 32 || c.linear_vh % c.linear_kh ||
+            !c.linear_kd || c.linear_kd > 256 || !c.linear_vd || c.linear_vd > 256 ||
+            !c.conv || c.conv > 32 || !c.vocab || c.vocab > 300000 || !c.context ||
+            c.context > 262144 || c.q8 > 1 || !std::isfinite(c.eps) ||
+            !std::isfinite(c.theta) || c.eps <= 0 || c.theta <= 0)
+            throw std::runtime_error("invalid model configuration");
+
+        size_t offset = 96;
+        auto tensor = [&](U rows, U cols, bool matrix = true, U element_size = 2) -> U {
+            offset = (offset + 15) & ~size_t(15);
+            size_t start = offset;
+            if (matrix && c.q8) {
+                if (cols % 32) throw std::runtime_error("Q8 requires columns divisible by 32");
+                offset += size_t(rows) * (cols / 32) * 36;
+            } else {
+                offset += size_t(rows) * cols * element_size;
+            }
+            if (offset > file.size) throw std::runtime_error("truncated model");
+            return static_cast<U>(start);
+        };
+        embedding = tensor(c.vocab, c.dim);
+        for (U i = 0; i < c.layers; ++i) {
+            Layer l{};
+            l.input = tensor(1, c.dim, false, 4);
+            if (c.full(i)) {
+                l.q = tensor(2 * c.qdim(), c.dim);
+                l.k = tensor(c.kvdim(), c.dim);
+                l.v = tensor(c.kvdim(), c.dim);
+                l.qnorm = tensor(1, c.head, false, 4);
+                l.knorm = tensor(1, c.head, false, 4);
+                l.o = tensor(c.dim, c.qdim());
+            } else {
+                l.mixed = tensor(c.mixed(), c.dim);
+                l.z = tensor(c.linear_v(), c.dim);
+                l.beta = tensor(c.linear_vh, c.dim);
+                l.decay = tensor(c.linear_vh, c.dim);
+                l.conv = tensor(c.mixed(), c.conv, false, 4);
+                l.dt = tensor(1, c.linear_vh, false, 4);
+                l.log_a = tensor(1, c.linear_vh, false, 4);
+                l.delta_norm = tensor(1, c.linear_vd, false, 4);
+                l.o = tensor(c.dim, c.linear_v());
+            }
+            l.post = tensor(1, c.dim, false, 4);
+            l.gate = tensor(c.ff, c.dim);
+            l.up = tensor(c.ff, c.dim);
+            l.down = tensor(c.dim, c.ff);
+            layers.push_back(l);
+        }
+        norm = tensor(1, c.dim, false, 4);
+        if (offset != file.size) throw std::runtime_error("unexpected trailing model data");
+    }
+};
+
+enum class Op { Embed, Matvec, Norm, Rope, Copy, Scores, Softmax, Context, Add, SwiGLU, SigmoidGate, Conv, L2, Decay, Delta, Matmul, DeltaBlock, Count };
+// Scratch offsets are in floats, weight offsets in bytes.
+struct Args {
+    U out = 0, x = 0, y = 0, w = 0, n = 0, count = 0, p = 0, groups = 0, stride = 0;
+    U aux = 0, tokens = 0;
+    float eps = 0;
+};
+static_assert(sizeof(Args) == 48);
+
+static float bf16(const uint8_t* weights, size_t index) {
+    uint16_t bits;
+    std::memcpy(&bits, weights + 2 * index, 2);
+    return std::bit_cast<float>(U(bits) << 16);
+}
+
+static float fp32(const uint8_t* weights, size_t index) {
+    float value;
+    std::memcpy(&value, weights + sizeof(float) * index, sizeof(float));
+    return value;
+}
+
+static float silu(float x) { return x / (1.0f + std::exp(-x)); }
+
+struct Cpu {
+    const Model& model;
+    std::vector<float> scratch;
+    Cpu(const Model& model, U size) : model(model), scratch(size) {}
+    float* data() { return scratch.data(); }
+    void begin() {}
+    void end() {}
+
+    void run(Op op, Args a, U count) {
+        float* out = data() + a.out;
+        const float* x = data() + a.x;
+        const float* y = data() + a.y;
+        const auto* w = model.file.data + a.w;
+        auto weight = [&](size_t i) {
+            if (!model.c.q8) return bf16(w, i);
+            const auto* block = w + 36 * (i / 32);
+            float scale;
+            std::memcpy(&scale, block, 4);
+            return scale * std::bit_cast<int8_t>(block[4 + i % 32]);
+        };
+        switch (op) {
+        case Op::Embed:
+            for (U i = 0; i < count; ++i) out[i] = weight(size_t(a.p) * a.n + i);
+            break;
+        case Op::Matvec:
+            for (U row = 0; row < count; ++row) {
+                float sum = 0;
+                for (U i = 0; i < a.n; ++i) sum += x[i] * weight(size_t(row) * a.n + i);
+                out[row] = sum;
+            }
+            break;
+        case Op::Matmul:
+            for (U row = 0; row < count; ++row) {
+                std::array<float, max_prefill_chunk> sums{};
+                for (U i = 0; i < a.n; ++i) {
+                    float value = bf16(w, size_t(row) * a.n + i);
+                    for (U t = 0; t < a.p; ++t) sums[t] += x[t * a.n + i] * value;
+                }
+                for (U t = 0; t < a.p; ++t) out[t * count + row] = sums[t];
+            }
+            break;
+        case Op::Norm:
+            for (U row = 0; row < count; ++row) {
+                const float* head = x + row * a.n;
+                float sum = 0;
+                for (U i = 0; i < a.n; ++i) sum += head[i] * head[i];
+                float scale = 1.0f / std::sqrt(sum / a.n + a.eps);
+                for (U i = 0; i < a.n; ++i) {
+                    U j = row * a.n + i;
+                    float adjusted = fp32(w, i) + float(a.p);
+                    float normalized = (head[i] * scale) * adjusted;
+                    out[j] = a.groups ? normalized * silu(y[j]) : normalized;
+                }
+            }
+            break;
+        case Op::Rope:
+            for (U i = 0; i < count; ++i) {
+                U half = a.n / 2, j = i % half, k = (i / half) * a.stride + j;
+                float left = out[k], right = out[k + half];
+                out[k] = left * x[j] - right * y[j];
+                out[k + half] = right * x[j] + left * y[j];
+            }
+            break;
+        case Op::Copy:
+            if (a.stride) {
+                for (U i = 0; i < count; ++i) out[i] = x[(i / a.n) * a.stride + (i % a.n)];
+            } else {
+                std::copy_n(x, count, out);
+            }
+            break;
+        case Op::Scores:
+            for (U i = 0; i < count; ++i) {
+                U head = i / a.p, pos = i % a.p;
+                const float* q = x + head * a.n;
+                const float* k = y + pos * a.stride + (head / a.groups) * a.n;
+                float sum = 0;
+                for (U j = 0; j < a.n; ++j) sum += q[j] * k[j];
+                out[i] = sum / std::sqrt(float(a.n));
+            }
+            break;
+        case Op::Softmax:
+            for (U head = 0; head < count; ++head) {
+                float* scores = out + head * a.n;
+                float max = *std::max_element(scores, scores + a.n), sum = 0;
+                for (U i = 0; i < a.n; ++i) {
+                    scores[i] = std::exp(scores[i] - max);
+                    sum += scores[i];
+                }
+                for (U i = 0; i < a.n; ++i) scores[i] /= sum;
+            }
+            break;
+        case Op::Context:
+            for (U i = 0; i < count; ++i) {
+                U head = i / a.n, channel = i % a.n;
+                float sum = 0;
+                for (U pos = 0; pos < a.p; ++pos)
+                    sum += x[head * a.p + pos] * y[pos * a.stride + (head / a.groups) * a.n + channel];
+                out[i] = sum;
+            }
+            break;
+        case Op::Add:
+            for (U i = 0; i < count; ++i) out[i] += x[i];
+            break;
+        case Op::SwiGLU:
+            for (U i = 0; i < count; ++i) out[i] = (out[i] / (1.0f + std::exp(-out[i]))) * x[i];
+            break;
+        case Op::SigmoidGate:
+            for (U i = 0; i < count; ++i) out[i] /= 1.0f + std::exp(-x[i]);
+            break;
+        case Op::Conv:
+            for (U i = 0; i < count; ++i) {
+                float* history = data() + a.y + i * a.n;
+                for (U j = 1; j < a.n; ++j) history[j - 1] = history[j];
+                history[a.n - 1] = out[i];
+                float sum = 0;
+                for (U j = 0; j < a.n; ++j) sum += history[j] * fp32(w, i * a.n + j);
+                out[i] = silu(sum);
+            }
+            break;
+        case Op::L2:
+            for (U row = 0; row < count; ++row) {
+                float* head = out + (row / a.p) * a.stride + (row % a.p) * a.n;
+                float sum = 0;
+                for (U j = 0; j < a.n; ++j) sum += head[j] * head[j];
+                float scale = 1.0f / std::sqrt(sum + a.eps);
+                for (U j = 0; j < a.n; ++j) head[j] *= scale;
+            }
+            break;
+        case Op::Decay:
+            for (U i = 0; i < count; ++i) {
+                U head = i % a.p, offset = 2 * (i / a.p) * a.p + head;
+                float z = x[i] + fp32(w, head);
+                float softplus = z > 20 ? z : std::log1p(std::exp(z));
+                out[offset] = std::exp(-std::exp(fp32(model.file.data + a.aux, head)) * softplus);
+                out[offset + a.p] = 1.0f / (1.0f + std::exp(-y[i]));
+            }
+            break;
+        case Op::Delta:
+            for (U i = 0; i < count; ++i) {
+                U head = i / a.p;
+                const float* q = x + (head / a.groups) * a.n;
+                const float* k = q + a.stride;
+                // State is [value head, key channel, value channel].
+                float* state = data() + a.aux + head * a.n * a.p + i % a.p;
+                float estimate = 0;
+                for (U j = 0; j < a.n; ++j) {
+                    state[j * a.p] *= y[head];
+                    estimate += state[j * a.p] * k[j];
+                }
+                float correction = (x[2 * a.stride + i] - estimate) * y[head + count / a.p];
+                float scale = 1.0f / std::sqrt(float(a.n));
+                float result = 0;
+                for (U j = 0; j < a.n; ++j) {
+                    state[j * a.p] += k[j] * correction;
+                    result += state[j * a.p] * (q[j] * scale);
+                }
+                out[i] = result;
+            }
+            break;
+        case Op::DeltaBlock:
+            // Match the single-token arithmetic in the CPU reference.
+            for (U t = 0; t < a.tokens; ++t) {
+                Args step = a;
+                step.out += t * count;
+                step.x += t * (2 * a.stride + count);
+                step.y += t * 2 * (count / a.p);
+                run(Op::Delta, step, count);
+            }
+            break;
+        case Op::Count:
+            throw std::logic_error("invalid operation");
+        }
+    }
+};
+
+#ifdef QWEN_METAL
+#include "metal_backend.hpp"
+#endif
+
+struct State {
+    U x, norm, q, k, v, att, delta, gate, up, cos, sin, scores, keys, values, logits, size;
+    U packed_q, attention_gate, mixed, z, beta, decay, delta_gate, history, recurrent;
+    bool block_gdn;
+    std::vector<float> inv_freq;
+
+    State(const Config& c, U context, U chunk, bool dump, bool block_gdn)
+        : block_gdn(block_gdn), inv_freq(c.rotary / 2) {
+        size_t next = 0;
+        auto alloc = [&](size_t count) {
+            size_t start = next;
+            next += count;
+            if (next > UINT32_MAX) throw std::runtime_error("scratch buffer too large");
+            return static_cast<U>(start);
+        };
+        auto rows = [&](U width) { return alloc(size_t(width) * chunk); };
+        x = rows(c.dim); norm = rows(c.dim);
+        q = rows(c.qdim()); k = rows(c.kvdim()); v = rows(c.kvdim());
+        att = rows(std::max(c.qdim(), c.linear_v())); delta = rows(c.dim);
+        gate = rows(c.ff); up = rows(c.ff);
+        packed_q = rows(2 * c.qdim()); attention_gate = rows(c.qdim());
+        mixed = rows(c.mixed()); z = rows(c.linear_v());
+        beta = rows(c.linear_vh); decay = rows(c.linear_vh); delta_gate = alloc(size_t(2) * c.linear_vh * (block_gdn ? chunk : 1));
+        cos = rows(c.rotary / 2); sin = rows(c.rotary / 2);
+        scores = alloc(size_t(c.heads) * context);
+        U full_count = 0;
+        for (U i = 0; i < c.layers; ++i) full_count += c.full(i);
+        size_t cache = size_t(full_count) * context * c.kvdim();
+        keys = alloc(cache); values = alloc(cache);
+        logits = alloc(size_t(c.vocab) * (dump ? chunk : 1));
+        history = alloc(size_t(c.layers - full_count) * c.mixed() * c.conv);
+        recurrent = alloc(size_t(c.layers - full_count) * c.linear_v() * c.linear_kd);
+        size = static_cast<U>(next);
+        for (U j = 0; j < c.rotary / 2; ++j)
+            inv_freq[j] = 1.0f / std::pow(c.theta, float(2 * j) / c.rotary);
+    }
+
+    template<class Backend>
+    void forward(Backend& b, const Model& model, std::span<const U> tokens,
+                 U pos, U context, bool output, bool dump = false) const {
+        const auto& c = model.c;
+        U count = static_cast<U>(tokens.size()), half = c.rotary / 2;
+        for (U t = 0; t < count; ++t) {
+            for (U j = 0; j < half; ++j) {
+                float angle = float(pos + t) * inv_freq[j];
+                b.data()[cos + t * half + j] = std::cos(angle);
+                b.data()[sin + t * half + j] = std::sin(angle);
+            }
+        }
+        auto mv = [&](U out, U in, U w, U rows, U cols) {
+            b.run(Op::Matvec, {.out=out, .x=in, .w=w, .n=cols}, rows);
+        };
+        auto project = [&](U out, U in, U w, U rows, U cols) {
+            if (count == 1) mv(out, in, w, rows, cols);
+            else b.run(Op::Matmul, {.out=out, .x=in, .w=w, .n=cols, .p=count}, rows);
+        };
+        auto rms = [&](U out, U in, U w, U rows, U cols) {
+            b.run(Op::Norm, {.out=out, .x=in, .w=w, .n=cols, .p=1, .eps=c.eps}, rows);
+        };
+        auto rope = [&](U out, U heads, U t) {
+            b.run(Op::Rope, {.out=out, .x=cos + t * half, .y=sin + t * half,
+                            .n=c.rotary, .stride=c.head}, heads * half);
+        };
+
+        b.begin();
+        for (U t = 0; t < count; ++t)
+            b.run(Op::Embed, {.out=x + t * c.dim, .w=model.embedding, .n=c.dim, .p=tokens[t]}, c.dim);
+        U full_index = 0, linear_index = 0;
+        for (U i = 0; i < c.layers; ++i) {
+            const auto& l = model.layers[i];
+            rms(norm, x, l.input, count, c.dim);
+            if (c.full(i)) {
+                project(packed_q, norm, l.q, 2 * c.qdim(), c.dim);
+                b.run(Op::Copy, {.out=q, .x=packed_q, .n=c.head, .stride=2 * c.head}, count * c.qdim());
+                b.run(Op::Copy, {.out=attention_gate, .x=packed_q + c.head, .n=c.head,
+                                 .stride=2 * c.head}, count * c.qdim());
+                project(k, norm, l.k, c.kvdim(), c.dim);
+                project(v, norm, l.v, c.kvdim(), c.dim);
+                rms(q, q, l.qnorm, count * c.heads, c.head);
+                rms(k, k, l.knorm, count * c.kv_heads, c.head);
+                for (U t = 0; t < count; ++t) {
+                    rope(q + t * c.qdim(), c.heads, t);
+                    rope(k + t * c.kvdim(), c.kv_heads, t);
+                }
+
+                U key = keys + full_index * context * c.kvdim();
+                U value = values + full_index * context * c.kvdim();
+                ++full_index;
+                b.run(Op::Copy, {.out=key + pos * c.kvdim(), .x=k}, count * c.kvdim());
+                b.run(Op::Copy, {.out=value + pos * c.kvdim(), .x=v}, count * c.kvdim());
+                U groups = c.heads / c.kv_heads;
+                for (U t = 0; t < count; ++t) {
+                    // K/V for the entire block are present, so cap each query at its own position.
+                    U causal = pos + t + 1;
+                    b.run(Op::Scores, {.out=scores, .x=q + t * c.qdim(), .y=key,
+                                       .n=c.head, .p=causal, .groups=groups, .stride=c.kvdim()},
+                          c.heads * causal);
+                    b.run(Op::Softmax, {.out=scores, .n=causal}, c.heads);
+                    b.run(Op::Context, {.out=att + t * c.qdim(), .x=scores, .y=value,
+                                        .n=c.head, .p=causal, .groups=groups, .stride=c.kvdim()}, c.qdim());
+                }
+                b.run(Op::SigmoidGate, {.out=att, .x=attention_gate}, count * c.qdim());
+                project(delta, att, l.o, c.dim, c.qdim());
+            } else {
+                project(mixed, norm, l.mixed, c.mixed(), c.dim);
+                project(z, norm, l.z, c.linear_v(), c.dim);
+                project(beta, norm, l.beta, c.linear_vh, c.dim);
+                project(decay, norm, l.decay, c.linear_vh, c.dim);
+                U conv_history = history + linear_index * c.mixed() * c.conv;
+                U state = recurrent + linear_index * c.linear_v() * c.linear_kd;
+                if (block_gdn && count > 1) {
+                    for (U t = 0; t < count; ++t)
+                        b.run(Op::Conv, {.out=mixed + t * c.mixed(), .y=conv_history,
+                                         .w=l.conv, .n=c.conv}, c.mixed());
+                    b.run(Op::L2, {.out=mixed, .n=c.linear_kd, .p=2 * c.linear_kh,
+                                  .stride=c.mixed(), .eps=1e-6f}, count * 2 * c.linear_kh);
+                    b.run(Op::Decay, {.out=delta_gate, .x=decay, .y=beta, .w=l.dt,
+                                      .p=c.linear_vh, .aux=l.log_a}, count * c.linear_vh);
+                    b.run(Op::DeltaBlock, {.out=att, .x=mixed, .y=delta_gate, .n=c.linear_kd,
+                                           .p=c.linear_vd, .groups=c.linear_vh / c.linear_kh,
+                                           .stride=c.linear_k(), .aux=state, .tokens=count}, c.linear_v());
+                } else {
+                    for (U t = 0; t < count; ++t) {
+                        U qkv = mixed + t * c.mixed();
+                        b.run(Op::Conv, {.out=qkv, .y=conv_history, .w=l.conv, .n=c.conv}, c.mixed());
+                        b.run(Op::L2, {.out=qkv, .n=c.linear_kd, .p=2 * c.linear_kh,
+                                      .stride=c.mixed(), .eps=1e-6f}, 2 * c.linear_kh);
+                        b.run(Op::Decay, {.out=delta_gate, .x=decay + t * c.linear_vh,
+                                          .y=beta + t * c.linear_vh, .w=l.dt, .p=c.linear_vh,
+                                          .aux=l.log_a}, c.linear_vh);
+                        b.run(Op::Delta, {.out=att + t * c.linear_v(), .x=qkv, .y=delta_gate, .n=c.linear_kd,
+                                          .p=c.linear_vd, .groups=c.linear_vh / c.linear_kh,
+                                          .stride=c.linear_k(), .aux=state}, c.linear_v());
+                    }
+                }
+                ++linear_index;
+                b.run(Op::Norm, {.out=att, .x=att, .y=z, .w=l.delta_norm, .n=c.linear_vd,
+                                 .groups=1, .eps=c.eps}, count * c.linear_vh);
+                project(delta, att, l.o, c.dim, c.linear_v());
+            }
+            b.run(Op::Add, {.out=x, .x=delta}, count * c.dim);
+            rms(norm, x, l.post, count, c.dim);
+            project(gate, norm, l.gate, c.ff, c.dim);
+            project(up, norm, l.up, c.ff, c.dim);
+            b.run(Op::SwiGLU, {.out=gate, .x=up}, count * c.ff);
+            project(delta, gate, l.down, c.dim, c.ff);
+            b.run(Op::Add, {.out=x, .x=delta}, count * c.dim);
+        }
+        if (output) {
+            for (U t = dump ? 0 : count - 1; t < count; ++t) {
+                rms(norm, x + t * c.dim, model.norm, 1, c.dim);
+                mv(logits + (dump ? t * c.vocab : 0), norm, model.embedding, c.vocab, c.dim);
+            }
+        }
+        b.end();
+    }
+};
+
+struct Options {
+    std::string_view backend = "cpu";
+    U generate = 0;
+    U eos = 248046;
+    const char* logits = nullptr;
+    bool benchmark = false;
+    bool block_gdn = false;
+    U prefill_chunk = 1;
+    std::vector<U> prompt;
+};
+
+static U number(std::string_view arg) {
+    U result;
+    auto [end, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), result);
+    if (ec != std::errc{} || end != arg.data() + arg.size())
+        throw std::runtime_error("invalid integer: " + std::string(arg));
+    return result;
+}
+
+template<class Backend>
+void infer(Backend& b, const Model& model, const State& s, const Options& o, U context) {
+    std::ofstream dump;
+    if (o.logits) {
+        dump.open(o.logits, std::ios::binary);
+        if (!dump) throw std::runtime_error("cannot open logits output");
+    }
+    auto reset = [&] { std::fill(b.data() + s.history, b.data() + s.size, 0.0f); };
+    reset();
+    std::vector<double> token_ms;
+    if (o.benchmark) {
+        size_t warmup = std::min<size_t>(o.prefill_chunk, o.prompt.size());
+        s.forward(b, model, std::span(o.prompt).first(warmup), 0, context, true);
+        reset();
+        token_ms.reserve(o.generate);
+    }
+    auto start = std::chrono::steady_clock::now();
+    U token = o.prompt.front();
+    U steps = context - (o.generate > 0 && !o.logits ? 1 : 0);
+    for (U pos = 0; pos < steps;) {
+        auto tokens = std::span<const U>(&token, 1);
+        if (pos < o.prompt.size())
+            tokens = std::span(o.prompt).subspan(pos, std::min<size_t>(o.prefill_chunk, o.prompt.size() - pos));
+        U next = pos + static_cast<U>(tokens.size());
+        bool last_prompt = next >= o.prompt.size();
+        s.forward(b, model, tokens, pos, context, last_prompt || o.logits, o.logits != nullptr);
+        pos = next;
+        const float* logits = b.data() + s.logits;
+        if (o.logits) {
+            dump.write(reinterpret_cast<const char*>(logits), tokens.size() * model.c.vocab * sizeof(float));
+            if (!dump) throw std::runtime_error("cannot write logits");
+            logits += (tokens.size() - 1) * model.c.vocab;
+        }
+        if (last_prompt && pos < context) {
+            token = static_cast<U>(std::max_element(logits, logits + model.c.vocab) - logits);
+            if (o.benchmark) {
+                std::chrono::duration<double, std::milli> delay = std::chrono::steady_clock::now() - start;
+                token_ms.push_back(delay.count());
+            }
+            std::cout << token << '\n';
+            if (!o.benchmark && (token == o.eos || (model.c.vocab == 248320 && token == 248044))) break;
+        }
+    }
+    if (o.logits) {
+        dump.close();
+        if (!dump) throw std::runtime_error("cannot finish logits output");
+    }
+    std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+    std::cerr << o.backend << ": " << elapsed.count() << " s\n";
+    if (o.benchmark) {
+        rusage usage{};
+        auto rss = getrusage(RUSAGE_SELF, &usage) == 0 ? uint64_t(usage.ru_maxrss) : 0;
+#ifndef __APPLE__
+        rss *= 1024;
+#endif
+        std::cerr << "BENCH {\"peak_rss_bytes\":" << rss << ",\"scratch_bytes\":"
+                  << uint64_t(s.size) * sizeof(float) << ",\"token_ms\":[";
+        for (size_t i = 0; i < token_ms.size(); ++i)
+            std::cerr << (i ? "," : "") << token_ms[i];
+        std::cerr << "]}\n";
+    }
+}
+
+int main(int argc, char** argv) try {
+    if (argc < 3) {
+        std::cerr << "usage: qwen MODEL [--backend cpu|metal|metal-step] [--generate N] "
+                     "[--eos ID] [--logits FILE] [--benchmark] [--prefill-chunk N] [--gdn-block] TOKEN...\n";
+        return 2;
+    }
+    Options options;
+    for (int i = 2; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (!arg.starts_with("--")) {
+            options.prompt.push_back(number(arg));
+            continue;
+        }
+        if (arg == "--benchmark") {
+            options.benchmark = true;
+            continue;
+        }
+        if (arg == "--gdn-block") {
+            options.block_gdn = true;
+            continue;
+        }
+        if (++i >= argc) throw std::runtime_error("missing value for " + std::string(arg));
+        if (arg == "--backend") options.backend = argv[i];
+        else if (arg == "--generate") options.generate = number(argv[i]);
+        else if (arg == "--prefill-chunk") options.prefill_chunk = number(argv[i]);
+        else if (arg == "--eos") options.eos = number(argv[i]);
+        else if (arg == "--logits") options.logits = argv[i];
+        else throw std::runtime_error("unknown option: " + std::string(arg));
+    }
+
+    std::error_code path_error;
+    if (options.logits && std::filesystem::equivalent(argv[1], options.logits, path_error))
+        throw std::runtime_error("model and logits paths must differ");
+    Model model(argv[1]);
+    if (options.prompt.empty()) throw std::runtime_error("at least one token is required");
+    if (options.benchmark && (options.generate < 2 || options.logits))
+        throw std::runtime_error("--benchmark requires at least two generated tokens and no logits dump");
+    if (options.prompt.size() + size_t(options.generate) > model.c.context)
+        throw std::runtime_error("prompt and generation exceed context limit");
+    for (U token : options.prompt)
+        if (token >= model.c.vocab) throw std::runtime_error("token exceeds vocabulary");
+    U context = static_cast<U>(options.prompt.size() + options.generate);
+    if (!options.prefill_chunk || options.prefill_chunk > max_prefill_chunk)
+        throw std::runtime_error("prefill chunk must be between 1 and 32");
+    if (options.prefill_chunk > 1 && model.c.q8)
+        throw std::runtime_error("chunked prefill requires BF16 weights");
+    U chunk = std::min<U>(options.prefill_chunk, static_cast<U>(options.prompt.size()));
+    if (options.block_gdn && options.prefill_chunk == 1)
+        throw std::runtime_error("--gdn-block requires --prefill-chunk greater than 1");
+    if (options.block_gdn && options.backend != "cpu" && model.c.linear_kd != 128)
+        throw std::runtime_error("Metal Gated DeltaNet block kernel requires 128 key channels");
+    State state(model.c, context, chunk, options.logits != nullptr, options.block_gdn);
+    if (options.backend == "cpu") {
+        Cpu backend(model, state.size);
+        infer(backend, model, state, options, context);
+#ifdef QWEN_METAL
+    } else if (options.backend == "metal" || options.backend == "metal-step") {
+        Metal backend(model, state.size, options.backend == "metal-step");
+        infer(backend, model, state, options, context);
+#endif
+    } else {
+        throw std::runtime_error("backend unavailable: " + std::string(options.backend));
+    }
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << "error: " << e.what() << '\n';
+    return 1;
+}

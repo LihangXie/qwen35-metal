@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Run 24 fixed, first-turn MT-Bench prompts against the Qwen text engine."""
+import argparse
+import hashlib
+import json
+import platform
+import statistics
+import subprocess
+import time
+from pathlib import Path
+from urllib.request import urlopen
+
+from transformers import AutoTokenizer
+
+REVISION = "587d5cfa1609a43d192cedb8441cac3c17db105d"
+DATASET_URL = (f"https://raw.githubusercontent.com/lm-sys/FastChat/{REVISION}"
+               "/fastchat/llm_judge/data/mt_bench/question.jsonl")
+DATASET_SHA256 = "119565adbab82227089cefdb44c8d7e2cf04dc0a0ec233634c82e7d4e2a944f7"
+IDS = (81, 85, 88, 91, 98, 99, 104, 107, 108, 116, 117, 120,
+       122, 125, 130, 131, 139, 140, 141, 144, 150, 152, 157, 159)
+OUTPUT_TOKENS = 16
+
+
+def load_requests(dataset, checkpoint):
+    if dataset.exists():
+        data = dataset.read_bytes()
+    else:
+        with urlopen(DATASET_URL, timeout=30) as source:
+            data = source.read()
+    if hashlib.sha256(data).hexdigest() != DATASET_SHA256:
+        raise ValueError("MT-Bench dataset differs from the pinned upstream version")
+    if not dataset.exists():
+        dataset.parent.mkdir(parents=True, exist_ok=True)
+        dataset.write_bytes(data)
+    questions = {row["question_id"]: row for row in map(json.loads, data.splitlines())}
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
+    requests = []
+    for question_id in IDS:
+        entry = questions[question_id]
+        text = tokenizer.apply_chat_template(
+            [{"role": "user", "content": entry["turns"][0]}],
+            tokenize=False, add_generation_prompt=True, enable_thinking=False,
+        )
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        requests.append((question_id, entry["category"], ids))
+    return requests
+
+
+def run_request(binary, model, backend, ids, chunk, block_gdn):
+    cmd = [str(binary.resolve()), str(model), "--backend", backend, "--benchmark",
+           "--prefill-chunk", str(chunk), "--generate", str(OUTPUT_TOKENS), *map(str, ids)]
+    if block_gdn:
+        cmd.append("--gdn-block")
+    start = time.perf_counter()
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    process_ms = (time.perf_counter() - start) * 1000
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip())
+    record = next((line[6:] for line in result.stderr.splitlines() if line.startswith("BENCH ")), None)
+    if record is None:
+        raise ValueError("engine did not emit benchmark data; rebuild it")
+    values = json.loads(record)
+    tokens = [int(line) for line in result.stdout.splitlines()]
+    marks = values.pop("token_ms")
+    if len(tokens) != OUTPUT_TOKENS or len(marks) != OUTPUT_TOKENS:
+        raise ValueError("engine did not generate the fixed number of tokens")
+    gaps = [end - begin for begin, end in zip(marks, marks[1:])]
+    if marks[0] <= 0 or any(gap <= 0 for gap in gaps):
+        raise ValueError("invalid time measurements")
+    return dict(values, input_tokens=len(ids), output_tokens=len(tokens),
+                ttft_ms=marks[0], itl_ms=gaps, tpot_ms=statistics.mean(gaps), e2e_ms=marks[-1],
+                decode_tok_s=1000 * len(gaps) / sum(gaps), process_ms=process_ms)
+
+
+def distribution(values):
+    values = sorted(values)
+
+    def percentile(fraction):
+        index = fraction * (len(values) - 1)
+        left = int(index)
+        right = min(len(values) - 1, left + 1)
+        return values[left] + (values[right] - values[left]) * (index - left)
+
+    return dict(mean=statistics.mean(values), p50=percentile(0.5),
+                p95=percentile(0.95), p99=percentile(0.99))
+
+
+def summarize(rows):
+    seconds = sum(row["e2e_ms"] for row in rows) / 1000
+    inputs = sum(row["input_tokens"] for row in rows)
+    outputs = sum(row["output_tokens"] for row in rows)
+    gaps = [gap for row in rows for gap in row["itl_ms"]]
+    result = {metric: distribution(row[metric] for row in rows)
+              for metric in ("ttft_ms", "tpot_ms", "e2e_ms", "process_ms")}
+    result["itl_ms"] = distribution(gaps)
+    result.update(
+        requests=len(rows), input_tokens=inputs, output_tokens=outputs,
+        requests_per_s=len(rows) / seconds, input_tok_s=inputs / seconds,
+        output_tok_s=outputs / seconds, total_tok_s=(inputs + outputs) / seconds,
+        decode_tok_s=1000 * len(gaps) / sum(gaps),
+        peak_rss_bytes=max(row["peak_rss_bytes"] for row in rows),
+        max_scratch_bytes=max(row["scratch_bytes"] for row in rows),
+    )
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", type=Path, default=Path("weights/hf35"))
+    parser.add_argument("--dataset", type=Path, default=Path("build/mt-bench.jsonl"))
+    parser.add_argument("--binary", type=Path, default=Path("build/qwen-metal"))
+    parser.add_argument("--backend", choices=("metal", "metal-step", "cpu"), default="metal")
+    parser.add_argument("--model", type=Path, action="append", help="repeat for multiple weight files")
+    parser.add_argument("--prefill-chunk", type=int, choices=range(1, 33), default=1)
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--output", type=Path, default=Path("build/mt-bench-results.json"))
+    parser.add_argument("--gdn-block", action="store_true")
+    args = parser.parse_args()
+    if args.gdn_block and args.prefill_chunk == 1:
+        parser.error("--gdn-block requires --prefill-chunk greater than 1")
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
+    models = args.model or [Path("weights/qwen35-bf16.bin"), Path("weights/qwen35-q8.bin")]
+    if args.prefill_chunk > 1 and not args.model:
+        parser.error("select BF16 weights explicitly with --model for chunked prefill")
+    requests = load_requests(args.dataset, args.checkpoint)
+    groups = []
+    for model in models:
+        rows = []
+        for trial in range(args.repeat):
+            for question_id, category, ids in requests:
+                row = run_request(args.binary, model, args.backend, ids, args.prefill_chunk, args.gdn_block)
+                row.update(question_id=question_id, category=category, trial=trial + 1)
+                rows.append(row)
+                print(f"{model.stem} {len(rows)}/{len(requests) * args.repeat}: "
+                      f"id={question_id}, input={len(ids)}, TTFT={row['ttft_ms']:.1f} ms, "
+                      f"decode={row['decode_tok_s']:.2f} tok/s", flush=True)
+        summary = summarize(rows)
+        groups.append(dict(model=str(model), weight_bytes=model.stat().st_size,
+                           summary=summary, requests=rows))
+        print(json.dumps(summary, indent=2), flush=True)
+    report = dict(dataset="MT-Bench", revision=REVISION, dataset_sha256=DATASET_SHA256,
+                  question_ids=IDS, generated_tokens_per_request=OUTPUT_TOKENS,
+                  backend=args.backend, prefill_chunk=args.prefill_chunk, gdn_block=args.gdn_block,
+                  repeat=args.repeat, platform=platform.platform(), groups=groups)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(report, indent=2) + "\n")
+    print(args.output)
+
+
+if __name__ == "__main__":
+    main()

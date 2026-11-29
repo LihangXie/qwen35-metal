@@ -1,0 +1,4 @@
+/build/
+/weights/
+/vendor/
+__pycache__/

@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Check every prompt-position logit and greedy token against Transformers."""
+import argparse
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+import torch
+from transformers import Qwen3_5TextConfig, Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration
+
+from pack import pack, tensor_layout
+
+
+def fixture(path):
+    torch.manual_seed(304)
+    c = Qwen3_5TextConfig(
+        hidden_size=64, intermediate_size=96, num_hidden_layers=4,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+        linear_key_head_dim=16, linear_value_head_dim=32,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_conv_kernel_dim=4,
+        layer_types=["linear_attention", "full_attention", "linear_attention", "full_attention"],
+        vocab_size=256, max_position_embeddings=256, tie_word_embeddings=True, eos_token_id=255,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000000,
+                         "partial_rotary_factor": 0.5, "mrope_section": [3, 3, 2]})
+    model = Qwen3_5ForCausalLM(c)
+    with torch.no_grad():
+        for layer in model.model.layers:
+            if layer.block_type == "full_attention":
+                for norm in (layer.self_attn.q_norm, layer.self_attn.k_norm):
+                    norm.weight.uniform_(-0.25, 0.25)
+    model.to(torch.bfloat16).save_pretrained(path)
+
+
+def reference(checkpoint, packed, prompt, q8):
+    config = json.loads((checkpoint / "config.json").read_text())
+    model_type = Qwen3_5ForConditionalGeneration if "text_config" in config else Qwen3_5ForCausalLM
+    model = model_type.from_pretrained(
+        checkpoint, dtype=torch.float32, attn_implementation="eager").eval()
+    if q8:
+        # Independently dequantize the packed matrices for the Q8 numerical reference.
+        offset = 96
+        weights = model.state_dict()
+        with packed.open("rb") as stream, torch.no_grad():
+            for name, shape in tensor_layout(config):
+                offset += -offset % 16
+                if len(shape) != 2:
+                    offset += math.prod(shape) * 4
+                    continue
+                blocks = shape[0] * shape[1] // 32
+                stream.seek(offset)
+                dtype = np.dtype([("scale", "<f4"), ("values", "i1", (32,))])
+                for start in range(0, blocks, 65536):
+                    count = min(65536, blocks - start)
+                    data = np.frombuffer(stream.read(count * 36), dtype=dtype)
+                    values = (data["scale"][:, None] * data["values"]).reshape(-1)
+                    weights[name].view(-1)[start * 32:(start + count) * 32].copy_(torch.from_numpy(values))
+                offset += blocks * 36
+    with torch.inference_mode():
+        return model(torch.tensor([prompt]), use_cache=False).logits[0].numpy()
+
+
+def run(binary, backend, packed, prompt, dump, chunk, block_gdn):
+    cmd = [str(binary.resolve()), str(packed), "--backend", backend,
+           "--prefill-chunk", str(chunk), "--logits", str(dump), *map(str, prompt)]
+    if block_gdn:
+        cmd.append("--gdn-block")
+    subprocess.run(cmd, check=True)
+    return np.fromfile(dump, dtype="<f4").reshape(len(prompt), -1)
+
+
+def generate(binary, backend, packed, prompt, chunk, block_gdn):
+    cmd = [str(binary.resolve()), str(packed), "--backend", backend,
+           "--prefill-chunk", str(chunk), "--benchmark", "--generate", "4", *map(str, prompt)]
+    if block_gdn:
+        cmd.append("--gdn-block")
+    output = subprocess.check_output(cmd, text=True)
+    tokens = [int(line) for line in output.splitlines()]
+    if len(tokens) != 4:
+        raise ValueError("expected four generated tokens")
+    return tokens
+
+
+def compare(label, actual, expected, atol, rtol):
+    delta = np.abs(actual - expected)
+    match = np.count_nonzero(actual.argmax(axis=-1) == expected.argmax(axis=-1))
+    print(f"{label}: max_abs={delta.max():.7g} mean_abs={delta.mean():.7g} "
+          f"greedy={match}/{len(expected)}", flush=True)
+    np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol, equal_nan=False)
+    np.testing.assert_array_equal(actual.argmax(axis=-1), expected.argmax(axis=-1))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", type=Path, help="omit to build a small BF16 fixture")
+    parser.add_argument("--binary", type=Path, default=Path("build/qwen"))
+    parser.add_argument("--backend", action="append", default=[])
+    parser.add_argument("--prefill-chunk", type=int, choices=range(1, 33), default=1)
+    parser.add_argument("--gdn-block", action="store_true")
+    parser.add_argument("--packed-dir", type=Path, help="retain the validated packed weights")
+    precision = parser.add_mutually_exclusive_group()
+    precision.add_argument("--q8", action="store_true", help="check Q8 only")
+    precision.add_argument("--both", action="store_true", help="check BF16 and Q8")
+    parser.add_argument("--tokens", nargs="+", type=int, default=[15, 21, 34, 9, 15, 8, 55, 89, 21])
+    parser.add_argument("--atol", type=float, default=2e-4)
+    parser.add_argument("--rtol", type=float, default=2e-4)
+    args = parser.parse_args()
+    if (args.q8 or args.both) and args.prefill_chunk > 1:
+        parser.error("chunked prefill requires BF16 weights")
+    if args.gdn_block and args.prefill_chunk == 1:
+        parser.error("--gdn-block requires --prefill-chunk greater than 1")
+    torch.set_num_threads(2)
+    failures = []
+    with tempfile.TemporaryDirectory() as work:
+        work = Path(work)
+        checkpoint = args.checkpoint or work / "fixture"
+        if not args.checkpoint:
+            fixture(checkpoint)
+        packed_dir = args.packed_dir or work
+        packed_dir.mkdir(parents=True, exist_ok=True)
+        original = reference(checkpoint, None, args.tokens, False)
+        for q8 in ([False, True] if args.both else [args.q8]):
+            label = "Q8" if q8 else "BF16"
+            packed = packed_dir / f"qwen35-{label.lower()}.bin"
+            print(f"Checking {label}", flush=True)
+            pack(checkpoint, packed, q8)
+            expected = reference(checkpoint, packed, args.tokens, True) if q8 else original
+            if q8:
+                delta = np.abs(expected - original)
+                greedy = np.count_nonzero(expected.argmax(axis=-1) == original.argmax(axis=-1))
+                print(f"Q8 drift: max_abs={delta.max():.7g} mean_abs={delta.mean():.7g} "
+                      f"greedy={greedy}/{len(expected)}", flush=True)
+            for backend in args.backend or ["cpu"]:
+                check = f"{label}/{backend}"
+                try:
+                    dump = work / "logits.bin"
+                    actual = run(args.binary, backend, packed, args.tokens, dump, args.prefill_chunk, args.gdn_block)
+                    compare(check, actual, expected, args.atol, args.rtol)
+                    if args.prefill_chunk > 1:
+                        baseline_chunk = args.prefill_chunk if args.gdn_block else 1
+                        baseline = run(args.binary, backend, packed, args.tokens, dump, baseline_chunk, False)
+                        name = "GDN block vs. per-token recurrence" if args.gdn_block else "chunked vs. tokenwise"
+                        compare(f"{check} {name}", actual, baseline, args.atol, args.rtol)
+                        greedy = generate(args.binary, backend, packed, args.tokens, args.prefill_chunk,
+                                          args.gdn_block)
+                        expected_ids = generate(args.binary, backend, packed, args.tokens, baseline_chunk, False)
+                        np.testing.assert_array_equal(greedy, expected_ids)
+                        print(f"{check} generated tokens: 4/4 match", flush=True)
+                except subprocess.CalledProcessError as error:
+                    failures.append(check)
+                    print(f"{check} failed with exit status {error.returncode}", file=sys.stderr)
+                except (AssertionError, OSError, ValueError) as error:
+                    failures.append(check)
+                    print(f"{check} failed: {error}", file=sys.stderr)
+    if failures:
+        raise SystemExit("Failed checks: " + ", ".join(failures))
+
+
+if __name__ == "__main__":
+    main()

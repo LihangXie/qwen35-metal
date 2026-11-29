@@ -1,0 +1,117 @@
+#define NS_PRIVATE_IMPLEMENTATION
+#define MTL_PRIVATE_IMPLEMENTATION
+#include <Foundation/Foundation.hpp>
+#include <Metal/Metal.hpp>
+#include <array>
+
+#include "build/metal_source.hpp"
+
+struct Metal {
+    NS::SharedPtr<NS::AutoreleasePool> pool;
+    NS::SharedPtr<MTL::Device> device;
+    NS::SharedPtr<MTL::CommandQueue> queue;
+    NS::SharedPtr<MTL::Buffer> weights, scratch;
+    std::array<NS::SharedPtr<MTL::ComputePipelineState>, size_t(Op::Count)> pipes;
+    NS::SharedPtr<NS::AutoreleasePool> token_pool;
+    MTL::CommandBuffer* command = nullptr;
+    MTL::ComputeCommandEncoder* encoder = nullptr;
+    bool step;
+
+    Metal(const Model& model, U size, bool step)
+        : pool(NS::TransferPtr(NS::AutoreleasePool::alloc()->init())),
+          device(NS::TransferPtr(MTL::CreateSystemDefaultDevice())), step(step) {
+        if (!device) throw std::runtime_error("no Metal device available in this process");
+        if (!device->hasUnifiedMemory())
+            throw std::runtime_error("Metal with unified memory is required");
+        if (model.file.mapped > device->maxBufferLength() ||
+            size_t(size) * sizeof(float) > device->maxBufferLength())
+            throw std::runtime_error("model or KV cache exceeds the Metal buffer limit");
+
+        queue = NS::TransferPtr(device->newCommandQueue());
+        weights = NS::TransferPtr(device->newBuffer(model.file.data, model.file.mapped,
+                                                    MTL::ResourceStorageModeShared, nullptr));
+        scratch = NS::TransferPtr(device->newBuffer(size_t(size) * sizeof(float),
+                                                    MTL::ResourceStorageModeShared));
+        if (!queue || !weights || !scratch)
+            throw std::runtime_error("Metal queue or shared buffer allocation failed");
+        if (weights->contents() != model.file.data)
+            throw std::runtime_error("Metal weight buffer is not backed by the mapping");
+
+        auto options = NS::TransferPtr(MTL::CompileOptions::alloc()->init());
+        options->setFastMathEnabled(false);
+        NS::Error* error = nullptr;
+        auto library = NS::TransferPtr(device->newLibrary(string(metal_source), options.get(), &error));
+        if (!library) fail("Metal shader compilation failed", error);
+        const char* names[] = {
+            model.c.q8 ? "embed_q8" : "embed_bf16",
+            model.c.q8 ? "matvec_q8" : "matvec_bf16",
+            "rms_norm", "rope", "copy_values", "attention_scores", "softmax",
+            "attention_context", "residual_add", "swiglu",
+            "sigmoid_gate", "delta_conv", "delta_l2", "delta_decay", "delta_recur", "matmul_bf16", "delta_recur_block"
+        };
+        static_assert(std::size(names) == size_t(Op::Count));
+        for (size_t i = 0; i < pipes.size(); ++i) {
+            auto function = NS::TransferPtr(library->newFunction(string(names[i])));
+            if (!function) throw std::runtime_error(std::string("missing Metal shader ") + names[i]);
+            pipes[i] = NS::TransferPtr(device->newComputePipelineState(function.get(), &error));
+            if (!pipes[i]) fail(names[i], error);
+        }
+    }
+
+    static NS::String* string(const char* s) { return NS::String::string(s, NS::UTF8StringEncoding); }
+    [[noreturn]] static void fail(const char* message, NS::Error* error) {
+        throw std::runtime_error(std::string(message) + (error ? std::string(": ") +
+                                 error->localizedDescription()->utf8String() : ""));
+    }
+
+    float* data() { return static_cast<float*>(scratch->contents()); }
+    void open_command() {
+        command = queue->commandBuffer();
+        if (!command) throw std::runtime_error("cannot create Metal command buffer");
+        encoder = command->computeCommandEncoder();
+        if (!encoder) throw std::runtime_error("cannot create Metal compute encoder");
+        encoder->setBuffer(scratch.get(), 0, 0);
+        encoder->setBuffer(weights.get(), 0, 1);
+    }
+    void submit() {
+        encoder->endEncoding();
+        command->commit();
+        command->waitUntilCompleted();
+        if (command->status() != MTL::CommandBufferStatusCompleted)
+            fail("Metal command failed", command->error());
+    }
+    void begin() {
+        token_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+        if (!step) open_command();
+    }
+    void end() {
+        if (!step) submit();
+        token_pool = {};
+    }
+
+    void run(Op op, Args a, U count) {
+        if (step) open_command();
+        auto* pipeline = pipes[size_t(op)].get();
+        a.count = count;
+        encoder->setComputePipelineState(pipeline);
+        encoder->setBytes(&a, sizeof(a), 2);
+        NS::UInteger width = pipeline->threadExecutionWidth();
+        if (op == Op::Matvec) {
+            constexpr U rows_per_group = 4;
+            encoder->dispatchThreadgroups(MTL::Size((count + rows_per_group - 1) / rows_per_group, 1, 1),
+                                          MTL::Size(width * rows_per_group, 1, 1));
+        } else if (op == Op::Matmul) {
+            encoder->dispatchThreadgroups(MTL::Size((count + 15) / 16, (a.p + 7) / 8, 1),
+                                          MTL::Size(128, 1, 1));
+        } else if (op == Op::DeltaBlock) {
+            if (width != 32) throw std::runtime_error("Gated DeltaNet block kernel requires 32 SIMD lanes");
+            constexpr U lanes = 128;
+            encoder->dispatchThreadgroups(MTL::Size((count * 8 + lanes - 1) / lanes, 1, 1),
+                                          MTL::Size(lanes, 1, 1));
+        } else {
+            encoder->dispatchThreads(MTL::Size(count, 1, 1), MTL::Size(width, 1, 1));
+        }
+        if (step) submit();
+        else encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+    }
+};

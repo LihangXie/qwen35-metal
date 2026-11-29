@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Use the original Qwen tokenizer around the token-only runtime."""
+import argparse
+from pathlib import Path
+import subprocess
+
+from transformers import AutoTokenizer
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("prompt")
+    parser.add_argument("--steps", type=int, default=32)
+    parser.add_argument("--prefill-chunk", type=int, choices=range(1, 33), default=1)
+    parser.add_argument("--backend", choices=("cpu", "metal", "metal-step"), default="cpu")
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--gdn-block", action="store_true")
+    args = parser.parse_args()
+    if args.gdn_block and args.prefill_chunk == 1:
+        parser.error("--gdn-block requires --prefill-chunk greater than 1")
+
+    tokenizer = AutoTokenizer.from_pretrained(args.checkpoint)
+    text = tokenizer.apply_chat_template(
+        [{"role": "user", "content": args.prompt}],
+        tokenize=False, add_generation_prompt=True, enable_thinking=False,
+    )
+    tokens = tokenizer.encode(text, add_special_tokens=False)
+    binary = args.binary or Path("build/qwen" if args.backend == "cpu" else "build/qwen-metal")
+    cmd = [str(binary.resolve()), str(args.model), "--backend", args.backend,
+           "--prefill-chunk", str(args.prefill_chunk), "--generate", str(args.steps),
+           "--eos", str(tokenizer.eos_token_id), *map(str, tokens)]
+    if args.gdn_block:
+        cmd.append("--gdn-block")
+    ids = [int(line) for line in subprocess.check_output(cmd, text=True).splitlines()]
+    print(tokenizer.decode(ids, skip_special_tokens=True))
+
+
+if __name__ == "__main__":
+    main()
