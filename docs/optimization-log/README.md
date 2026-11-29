@@ -13,3 +13,4 @@
 | [006](006-decode-profiling.md) | Decode 分段及算子计时 |
 | [007](007-q8-packed-gemv.md) | Metal Q8 向量化 GEMV |
 | [008](008-llama-cpp-reference.md) | llama.cpp 单请求 decode 对照 |
+| [009](009-metal-q8-fused-mlp.md) | Metal Q8 MLP 双投影与 SwiGLU 融合 |

@@ -135,7 +135,7 @@ struct Model {
     }
 };
 
-enum class Op { Embed, Matvec, Norm, Rope, Copy, Scores, Softmax, Context, Add, SwiGLU, SigmoidGate, Conv, L2, Decay, Delta, Matmul, DeltaBlock, Count };
+enum class Op { Embed, Matvec, Norm, Rope, Copy, Scores, Softmax, Context, Add, SwiGLU, SigmoidGate, Conv, L2, Decay, Delta, Matmul, DeltaBlock, FusedMlp, Count };
 using Clock = std::chrono::steady_clock;
 
 static double elapsed_ms(Clock::time_point start) {
@@ -164,7 +164,7 @@ struct DecodeProfile {
     void print(bool metal) const {
         constexpr const char* names[] = {
             "embed", "gemv", "norm", "rope", "copy", "scores", "softmax", "context",
-            "add", "swiglu", "sigmoid_gate", "conv", "l2", "decay", "delta", "gemm", "delta_block"
+            "add", "swiglu", "sigmoid_gate", "conv", "l2", "decay", "delta", "gemm", "delta_block", "fused_mlp"
         };
         static_assert(std::size(names) == size_t(Op::Count));
         std::cerr << "PROFILE {\"timing\":\"" << (metal ? "gpu_command_buffer" : "cpu_clock")
@@ -206,6 +206,7 @@ static float fp32(const uint8_t* weights, size_t index) {
 static float silu(float x) { return x / (1.0f + std::exp(-x)); }
 
 struct Cpu {
+    static constexpr bool q8_fused_mlp = false;
     const Model& model;
     std::vector<float> scratch;
     DecodeProfile* profile = nullptr;
@@ -387,6 +388,7 @@ struct Cpu {
                 run_op(Op::Delta, step, count);
             }
             break;
+        case Op::FusedMlp:
         case Op::Count:
             throw std::logic_error("invalid operation");
         }
@@ -539,9 +541,13 @@ struct State {
             }
             b.run(Op::Add, {.out=x, .x=delta}, count * c.dim);
             rms(norm, x, l.post, count, c.dim);
-            project(gate, norm, l.gate, c.ff, c.dim);
-            project(up, norm, l.up, c.ff, c.dim);
-            b.run(Op::SwiGLU, {.out=gate, .x=up}, count * c.ff);
+            if (b.q8_fused_mlp && count == 1) {
+                b.run(Op::FusedMlp, {.out=gate, .x=norm, .w=l.gate, .n=c.dim, .aux=l.up}, c.ff);
+            } else {
+                project(gate, norm, l.gate, c.ff, c.dim);
+                project(up, norm, l.up, c.ff, c.dim);
+                b.run(Op::SwiGLU, {.out=gate, .x=up}, count * c.ff);
+            }
             project(delta, gate, l.down, c.dim, c.ff);
             b.run(Op::Add, {.out=x, .x=delta}, count * c.dim);
         }
@@ -565,6 +571,7 @@ struct Options {
     std::string_view profile_decode;
     bool block_gdn = false;
     bool q8_gemv_packed = false;
+    bool q8_fused_mlp = false;
     U prefill_chunk = 1;
     std::vector<U> prompt;
 };
@@ -655,7 +662,7 @@ int main(int argc, char** argv) try {
     if (argc < 3) {
         std::cerr << "usage: qwen MODEL [--backend cpu|metal|metal-step] [--generate N] "
                      "[--eos ID] [--logits FILE] [--benchmark] [--prefill-chunk N] [--gdn-block] "
-                     "[--q8-gemv-packed] [--profile-decode stages|ops] TOKEN...\n";
+                     "[--q8-gemv-packed] [--q8-fused-mlp] [--profile-decode stages|ops] TOKEN...\n";
         return 2;
     }
     Options options;
@@ -675,6 +682,10 @@ int main(int argc, char** argv) try {
         }
         if (arg == "--q8-gemv-packed") {
             options.q8_gemv_packed = true;
+            continue;
+        }
+        if (arg == "--q8-fused-mlp") {
+            options.q8_fused_mlp = true;
             continue;
         }
         if (++i >= argc) throw std::runtime_error("missing value for " + std::string(arg));
@@ -710,6 +721,9 @@ int main(int argc, char** argv) try {
     if (options.q8_gemv_packed &&
         (!model.c.q8 || (options.backend != "metal" && options.backend != "metal-step")))
         throw std::runtime_error("--q8-gemv-packed requires Q8 weights and a Metal backend");
+    if (options.q8_fused_mlp &&
+        (!model.c.q8 || (options.backend != "metal" && options.backend != "metal-step")))
+        throw std::runtime_error("--q8-fused-mlp requires Q8 weights and a Metal backend");
     U chunk = std::min<U>(options.prefill_chunk, static_cast<U>(options.prompt.size()));
     if (options.block_gdn && options.prefill_chunk == 1)
         throw std::runtime_error("--gdn-block requires --prefill-chunk greater than 1");
@@ -721,7 +735,8 @@ int main(int argc, char** argv) try {
         infer(backend, model, state, options, context);
 #ifdef QWEN_METAL
     } else if (options.backend == "metal" || options.backend == "metal-step") {
-        Metal backend(model, state.size, options.backend == "metal-step", options.q8_gemv_packed);
+        Metal backend(model, state.size, options.backend == "metal-step",
+                      options.q8_gemv_packed, options.q8_fused_mlp);
         infer(backend, model, state, options, context);
 #endif
     } else {

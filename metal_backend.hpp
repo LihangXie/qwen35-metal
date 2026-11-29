@@ -17,12 +17,14 @@ struct Metal {
     MTL::ComputeCommandEncoder* encoder = nullptr;
     bool step;
     bool q8_gemv_packed;
+    bool q8_fused_mlp;
     DecodeProfile* profile = nullptr;
     bool lm_head = false;
 
-    Metal(const Model& model, U size, bool step, bool q8_gemv_packed)
+    Metal(const Model& model, U size, bool step, bool q8_gemv_packed, bool q8_fused_mlp)
         : pool(NS::TransferPtr(NS::AutoreleasePool::alloc()->init())),
-          device(NS::TransferPtr(MTL::CreateSystemDefaultDevice())), step(step), q8_gemv_packed(q8_gemv_packed) {
+          device(NS::TransferPtr(MTL::CreateSystemDefaultDevice())), step(step),
+          q8_gemv_packed(q8_gemv_packed), q8_fused_mlp(q8_fused_mlp) {
         if (!device) throw std::runtime_error("no Metal device available in this process");
         if (!device->hasUnifiedMemory())
             throw std::runtime_error("Metal with unified memory is required");
@@ -50,10 +52,11 @@ struct Metal {
             q8_gemv_packed ? "matvec_q8_packed" : model.c.q8 ? "matvec_q8" : "matvec_bf16",
             "rms_norm", "rope", "copy_values", "attention_scores", "softmax",
             "attention_context", "residual_add", "swiglu",
-            "sigmoid_gate", "delta_conv", "delta_l2", "delta_decay", "delta_recur", "matmul_bf16", "delta_recur_block"
+            "sigmoid_gate", "delta_conv", "delta_l2", "delta_decay", "delta_recur", "matmul_bf16", "delta_recur_block", "mlp_gate_up_q8"
         };
         static_assert(std::size(names) == size_t(Op::Count));
         for (size_t i = 0; i < pipes.size(); ++i) {
+            if (i == size_t(Op::FusedMlp) && !q8_fused_mlp) continue;
             auto function = NS::TransferPtr(library->newFunction(string(names[i])));
             if (!function) throw std::runtime_error(std::string("missing Metal shader ") + names[i]);
             pipes[i] = NS::TransferPtr(device->newComputePipelineState(function.get(), &error));
@@ -117,9 +120,9 @@ struct Metal {
         encoder->setComputePipelineState(pipeline);
         encoder->setBytes(&a, sizeof(a), 2);
         NS::UInteger width = pipeline->threadExecutionWidth();
-        if (op == Op::Matvec) {
+        if (op == Op::Matvec || op == Op::FusedMlp) {
             constexpr U simdgroups = 4;
-            U rows_per_group = q8_gemv_packed ? 4 * simdgroups : simdgroups;
+            U rows_per_group = op == Op::Matvec && q8_gemv_packed ? 4 * simdgroups : simdgroups;
             encoder->dispatchThreadgroups(MTL::Size((count + rows_per_group - 1) / rows_per_group, 1, 1),
                                           MTL::Size(width * simdgroups, 1, 1));
         } else if (op == Op::Matmul) {

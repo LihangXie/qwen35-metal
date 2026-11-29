@@ -63,24 +63,22 @@ def reference(checkpoint, packed, prompt, q8):
         return model(torch.tensor([prompt]), use_cache=False).logits[0].numpy()
 
 
-def run(binary, backend, packed, prompt, dump, chunk, block_gdn, q8_gemv_packed=False):
+def run(binary, backend, packed, prompt, dump, chunk, block_gdn, q8_flags=()):
     cmd = [str(binary.resolve()), str(packed), "--backend", backend,
            "--prefill-chunk", str(chunk), "--logits", str(dump), *map(str, prompt)]
     if block_gdn:
         cmd.append("--gdn-block")
-    if q8_gemv_packed:
-        cmd.append("--q8-gemv-packed")
+    cmd.extend(q8_flags)
     subprocess.run(cmd, check=True)
     return np.fromfile(dump, dtype="<f4").reshape(len(prompt), -1)
 
 
-def generate(binary, backend, packed, prompt, chunk, block_gdn, q8_gemv_packed=False):
+def generate(binary, backend, packed, prompt, chunk, block_gdn, q8_flags=()):
     cmd = [str(binary.resolve()), str(packed), "--backend", backend,
            "--prefill-chunk", str(chunk), "--benchmark", "--generate", "4", *map(str, prompt)]
     if block_gdn:
         cmd.append("--gdn-block")
-    if q8_gemv_packed:
-        cmd.append("--q8-gemv-packed")
+    cmd.extend(q8_flags)
     output = subprocess.check_output(cmd, text=True)
     tokens = [int(line) for line in output.splitlines()]
     if len(tokens) != 4:
@@ -112,10 +110,13 @@ def main():
     parser.add_argument("--atol", type=float, default=2e-4)
     parser.add_argument("--rtol", type=float, default=2e-4)
     parser.add_argument("--q8-gemv-packed", action="store_true")
+    parser.add_argument("--q8-fused-mlp", action="store_true")
     args = parser.parse_args()
-    backends = args.backend or (["metal"] if args.q8_gemv_packed else ["cpu"])
-    if args.q8_gemv_packed and (not args.q8 or any(b not in ("metal", "metal-step") for b in backends)):
-        parser.error("--q8-gemv-packed requires --q8 and a Metal backend")
+    q8_flags = [flag for flag, enabled in (("--q8-gemv-packed", args.q8_gemv_packed),
+                                         ("--q8-fused-mlp", args.q8_fused_mlp)) if enabled]
+    backends = args.backend or (["metal"] if q8_flags else ["cpu"])
+    if q8_flags and (not args.q8 or any(b not in ("metal", "metal-step") for b in backends)):
+        parser.error("Q8 Metal kernel options require --q8 and a Metal backend")
     if (args.q8 or args.both) and args.prefill_chunk > 1:
         parser.error("chunked prefill requires BF16 weights")
     if args.gdn_block and args.prefill_chunk == 1:
@@ -146,15 +147,16 @@ def main():
                 try:
                     dump = work / "logits.bin"
                     actual = run(args.binary, backend, packed, args.tokens, dump, args.prefill_chunk,
-                                 args.gdn_block, args.q8_gemv_packed)
+                                 args.gdn_block, q8_flags)
                     compare(check, actual, expected, args.atol, args.rtol)
-                    if args.q8_gemv_packed:
+                    if q8_flags:
+                        variant = " ".join(q8_flags)
                         baseline = run(args.binary, backend, packed, args.tokens, dump, 1, False)
-                        compare(f"{check} packed GEMV vs. original", actual, baseline, args.atol, args.rtol)
-                        greedy = generate(args.binary, backend, packed, args.tokens, 1, False, True)
+                        compare(f"{check} {variant} vs. original", actual, baseline, args.atol, args.rtol)
+                        greedy = generate(args.binary, backend, packed, args.tokens, 1, False, q8_flags)
                         expected_ids = generate(args.binary, backend, packed, args.tokens, 1, False)
                         np.testing.assert_array_equal(greedy, expected_ids)
-                        print(f"{check} packed GEMV generated tokens: 4/4 match", flush=True)
+                        print(f"{check} {variant} generated tokens: 4/4 match", flush=True)
                     if args.prefill_chunk > 1:
                         baseline_chunk = args.prefill_chunk if args.gdn_block else 1
                         baseline = run(args.binary, backend, packed, args.tokens, dump, baseline_chunk, False)

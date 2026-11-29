@@ -95,6 +95,12 @@ Apple M4，按 MT-Bench 三个代表长度配对。外部结果用合成 token�
 
 [原 GEMV 数据](benchmarks/results/mt-bench-q8-gemv-original.json) · [向量化 GEMV 数据](benchmarks/results/mt-bench-q8-gemv-packed.json) · [数值验收及 A/B 命令](docs/optimization-log/007-q8-packed-gemv.md)
 
+### Q8 MLP 融合
+
+Metal Q8 可用 `--q8-fused-mlp` 将 gate 投影、up 投影和 SwiGLU 合为一个 kernel。CLI、chat 包装器和 benchmark 支持同一选项。当前记录为每个 token 少 48 次 dispatch，实际 TPOT 待测。
+
+[实现及适用范围](docs/optimization-log/009-metal-q8-fused-mlp.md)
+
 ## 优化日志
 
 [按步骤阅读实现、数值验收和性能增量](docs/optimization-log/README.md)。

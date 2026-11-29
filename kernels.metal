@@ -93,6 +93,25 @@ kernel void matvec_q8_packed(device float* s [[buffer(0)]], device const uchar* 
     if (lane_in_row == 0) s[a.out + row] = sum;
 }
 
+// One SIMD group computes both projections for one SwiGLU channel.
+kernel void mlp_gate_up_q8(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                           constant Args& a [[buffer(2)]], uint group [[threadgroup_position_in_grid]],
+                           uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                           uint width [[threads_per_simdgroup]]) {
+    uint row = 4 * group + simd;
+    if (row >= a.count) return;
+    float gate = 0.0f, up = 0.0f;
+    for (uint i = lane; i < a.n; i += width) {
+        uint index = row * a.n + i;
+        float x = s[a.x + i];
+        gate += x * unpack_q8(w + a.w, index);
+        up += x * unpack_q8(w + a.aux, index);
+    }
+    gate = simd_sum(gate);
+    up = simd_sum(up);
+    if (lane == 0) s[a.out + row] = gated_silu(gate) * up;
+}
+
 // One threadgroup computes 8 token rows by 16 output channels.
 kernel void matmul_bf16(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
                         constant Args& a [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]],
