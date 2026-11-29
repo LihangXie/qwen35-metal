@@ -111,9 +111,11 @@ def main():
     parser.add_argument("--rtol", type=float, default=2e-4)
     parser.add_argument("--q8-gemv-packed", action="store_true")
     parser.add_argument("--q8-fused-mlp", action="store_true")
+    parser.add_argument("--q8-lm-head-split", action="store_true")
     args = parser.parse_args()
     q8_flags = [flag for flag, enabled in (("--q8-gemv-packed", args.q8_gemv_packed),
-                                         ("--q8-fused-mlp", args.q8_fused_mlp)) if enabled]
+                                         ("--q8-fused-mlp", args.q8_fused_mlp),
+                                         ("--q8-lm-head-split", args.q8_lm_head_split)) if enabled]
     backends = args.backend or (["metal"] if q8_flags else ["cpu"])
     if q8_flags and (not args.q8 or any(b not in ("metal", "metal-step") for b in backends)):
         parser.error("Q8 Metal kernel options require --q8 and a Metal backend")

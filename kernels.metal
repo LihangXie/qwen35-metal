@@ -93,6 +93,42 @@ kernel void matvec_q8_packed(device float* s [[buffer(0)]], device const uchar* 
     if (lane_in_row == 0) s[a.out + row] = sum;
 }
 
+// Four SIMD groups split the columns of two output rows.
+kernel void lm_head_q8_split(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                             constant Args& a [[buffer(2)]], uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[2][4];
+    uint row = group * 2;
+    uint blocks_per_row = a.n / 32;
+    device const Q8Block* weights = reinterpret_cast<device const Q8Block*>(w + a.w);
+    device const Q8Block* first = weights + row * blocks_per_row;
+    // For an odd output size, reuse the first row and skip the extra write.
+    device const Q8Block* second = weights + min(row + 1, a.count - 1) * blocks_per_row;
+    uint offset = (lane % 4) * 8;
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (uint block = simd * 8 + lane / 4; block < blocks_per_row; block += 32) {
+        float dot0 = 0.0f, dot1 = 0.0f;
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            float x = s[a.x + block * 32 + offset + j];
+            dot0 += x * float(first[block].values[offset + j]);
+            dot1 += x * float(second[block].values[offset + j]);
+        }
+        sum0 += dot0 * first[block].scale;
+        sum1 += dot1 * second[block].scale;
+    }
+    sum0 = simd_sum(sum0);
+    sum1 = simd_sum(sum1);
+    if (lane == 0) {
+        partial[0][simd] = sum0;
+        partial[1][simd] = sum1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0 && lane < 2 && row + lane < a.count) {
+        s[a.out + row + lane] = partial[lane][0] + partial[lane][1] + partial[lane][2] + partial[lane][3];
+    }
+}
+
 // One SIMD group computes both projections for one SwiGLU channel.
 kernel void mlp_gate_up_q8(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
                            constant Args& a [[buffer(2)]], uint group [[threadgroup_position_in_grid]],

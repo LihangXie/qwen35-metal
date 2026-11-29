@@ -18,6 +18,7 @@ def main():
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--gdn-block", action="store_true")
     parser.add_argument("--q8-fused-mlp", action="store_true")
+    parser.add_argument("--q8-lm-head-split", action="store_true")
     args = parser.parse_args()
     if args.gdn_block and args.prefill_chunk == 1:
         parser.error("--gdn-block requires --prefill-chunk greater than 1")
@@ -36,6 +37,8 @@ def main():
         cmd.append("--gdn-block")
     if args.q8_fused_mlp:
         cmd.append("--q8-fused-mlp")
+    if args.q8_lm_head_split:
+        cmd.append("--q8-lm-head-split")
     ids = [int(line) for line in subprocess.check_output(cmd, text=True).splitlines()]
     print(tokenizer.decode(ids, skip_special_tokens=True))
 

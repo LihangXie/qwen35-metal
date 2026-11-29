@@ -135,7 +135,7 @@ struct Model {
     }
 };
 
-enum class Op { Embed, Matvec, Norm, Rope, Copy, Scores, Softmax, Context, Add, SwiGLU, SigmoidGate, Conv, L2, Decay, Delta, Matmul, DeltaBlock, FusedMlp, Count };
+enum class Op { Embed, Matvec, Norm, Rope, Copy, Scores, Softmax, Context, Add, SwiGLU, SigmoidGate, Conv, L2, Decay, Delta, Matmul, DeltaBlock, FusedMlp, SplitLmHead, Count };
 using Clock = std::chrono::steady_clock;
 
 static double elapsed_ms(Clock::time_point start) {
@@ -164,7 +164,7 @@ struct DecodeProfile {
     void print(bool metal) const {
         constexpr const char* names[] = {
             "embed", "gemv", "norm", "rope", "copy", "scores", "softmax", "context",
-            "add", "swiglu", "sigmoid_gate", "conv", "l2", "decay", "delta", "gemm", "delta_block", "fused_mlp"
+            "add", "swiglu", "sigmoid_gate", "conv", "l2", "decay", "delta", "gemm", "delta_block", "fused_mlp", "split_lm_head"
         };
         static_assert(std::size(names) == size_t(Op::Count));
         std::cerr << "PROFILE {\"timing\":\"" << (metal ? "gpu_command_buffer" : "cpu_clock")
@@ -207,6 +207,7 @@ static float silu(float x) { return x / (1.0f + std::exp(-x)); }
 
 struct Cpu {
     static constexpr bool q8_fused_mlp = false;
+    static constexpr bool q8_lm_head_split = false;
     const Model& model;
     std::vector<float> scratch;
     DecodeProfile* profile = nullptr;
@@ -388,6 +389,7 @@ struct Cpu {
                 run_op(Op::Delta, step, count);
             }
             break;
+        case Op::SplitLmHead:
         case Op::FusedMlp:
         case Op::Count:
             throw std::logic_error("invalid operation");
@@ -555,7 +557,11 @@ struct State {
             for (U t = dump ? 0 : count - 1; t < count; ++t) {
                 rms(norm, x + t * c.dim, model.norm, 1, c.dim);
                 if (b.profile) b.begin_lm_head();
-                mv(logits + (dump ? t * c.vocab : 0), norm, model.embedding, c.vocab, c.dim);
+                U out = logits + (dump ? t * c.vocab : 0);
+                if (b.q8_lm_head_split)
+                    b.run(Op::SplitLmHead, {.out=out, .x=norm, .w=model.embedding, .n=c.dim}, c.vocab);
+                else
+                    mv(out, norm, model.embedding, c.vocab, c.dim);
             }
         }
         b.end();
@@ -572,6 +578,7 @@ struct Options {
     bool block_gdn = false;
     bool q8_gemv_packed = false;
     bool q8_fused_mlp = false;
+    bool q8_lm_head_split = false;
     U prefill_chunk = 1;
     std::vector<U> prompt;
 };
@@ -662,7 +669,7 @@ int main(int argc, char** argv) try {
     if (argc < 3) {
         std::cerr << "usage: qwen MODEL [--backend cpu|metal|metal-step] [--generate N] "
                      "[--eos ID] [--logits FILE] [--benchmark] [--prefill-chunk N] [--gdn-block] "
-                     "[--q8-gemv-packed] [--q8-fused-mlp] [--profile-decode stages|ops] TOKEN...\n";
+                     "[--q8-gemv-packed] [--q8-fused-mlp] [--q8-lm-head-split] [--profile-decode stages|ops] TOKEN...\n";
         return 2;
     }
     Options options;
@@ -686,6 +693,10 @@ int main(int argc, char** argv) try {
         }
         if (arg == "--q8-fused-mlp") {
             options.q8_fused_mlp = true;
+            continue;
+        }
+        if (arg == "--q8-lm-head-split") {
+            options.q8_lm_head_split = true;
             continue;
         }
         if (++i >= argc) throw std::runtime_error("missing value for " + std::string(arg));
@@ -724,6 +735,9 @@ int main(int argc, char** argv) try {
     if (options.q8_fused_mlp &&
         (!model.c.q8 || (options.backend != "metal" && options.backend != "metal-step")))
         throw std::runtime_error("--q8-fused-mlp requires Q8 weights and a Metal backend");
+    if (options.q8_lm_head_split &&
+        (!model.c.q8 || (options.backend != "metal" && options.backend != "metal-step")))
+        throw std::runtime_error("--q8-lm-head-split requires Q8 weights and a Metal backend");
     U chunk = std::min<U>(options.prefill_chunk, static_cast<U>(options.prompt.size()));
     if (options.block_gdn && options.prefill_chunk == 1)
         throw std::runtime_error("--gdn-block requires --prefill-chunk greater than 1");
@@ -736,7 +750,7 @@ int main(int argc, char** argv) try {
 #ifdef QWEN_METAL
     } else if (options.backend == "metal" || options.backend == "metal-step") {
         Metal backend(model, state.size, options.backend == "metal-step",
-                      options.q8_gemv_packed, options.q8_fused_mlp);
+                      options.q8_gemv_packed, options.q8_fused_mlp, options.q8_lm_head_split);
         infer(backend, model, state, options, context);
 #endif
     } else {

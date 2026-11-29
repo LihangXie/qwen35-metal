@@ -101,6 +101,12 @@ Metal Q8 可用 `--q8-fused-mlp` 将 gate 投影、up 投影和 SwiGLU 合为一
 
 [实现及适用范围](docs/optimization-log/009-metal-q8-fused-mlp.md)
 
+### Q8 LM head 多组规约
+
+`--q8-lm-head-split` 让四个 32-lane SIMD group 分摊两行词表权重的点积。沿用现有 Q8 文件，使用 FP32 计算，默认模式继续使用原 GEMV。
+
+[实现与验收命令](docs/optimization-log/010-metal-q8-lm-head-split.md)
+
 ## 优化日志
 
 [按步骤阅读实现、数值验收和性能增量](docs/optimization-log/README.md)。

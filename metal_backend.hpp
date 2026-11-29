@@ -18,13 +18,15 @@ struct Metal {
     bool step;
     bool q8_gemv_packed;
     bool q8_fused_mlp;
+    bool q8_lm_head_split;
     DecodeProfile* profile = nullptr;
     bool lm_head = false;
 
-    Metal(const Model& model, U size, bool step, bool q8_gemv_packed, bool q8_fused_mlp)
+    Metal(const Model& model, U size, bool step, bool q8_gemv_packed, bool q8_fused_mlp,
+          bool q8_lm_head_split)
         : pool(NS::TransferPtr(NS::AutoreleasePool::alloc()->init())),
           device(NS::TransferPtr(MTL::CreateSystemDefaultDevice())), step(step),
-          q8_gemv_packed(q8_gemv_packed), q8_fused_mlp(q8_fused_mlp) {
+          q8_gemv_packed(q8_gemv_packed), q8_fused_mlp(q8_fused_mlp), q8_lm_head_split(q8_lm_head_split) {
         if (!device) throw std::runtime_error("no Metal device available in this process");
         if (!device->hasUnifiedMemory())
             throw std::runtime_error("Metal with unified memory is required");
@@ -52,11 +54,13 @@ struct Metal {
             q8_gemv_packed ? "matvec_q8_packed" : model.c.q8 ? "matvec_q8" : "matvec_bf16",
             "rms_norm", "rope", "copy_values", "attention_scores", "softmax",
             "attention_context", "residual_add", "swiglu",
-            "sigmoid_gate", "delta_conv", "delta_l2", "delta_decay", "delta_recur", "matmul_bf16", "delta_recur_block", "mlp_gate_up_q8"
+            "sigmoid_gate", "delta_conv", "delta_l2", "delta_decay", "delta_recur", "matmul_bf16", "delta_recur_block",
+            "mlp_gate_up_q8", "lm_head_q8_split"
         };
         static_assert(std::size(names) == size_t(Op::Count));
         for (size_t i = 0; i < pipes.size(); ++i) {
             if (i == size_t(Op::FusedMlp) && !q8_fused_mlp) continue;
+            if (i == size_t(Op::SplitLmHead) && !q8_lm_head_split) continue;
             auto function = NS::TransferPtr(library->newFunction(string(names[i])));
             if (!function) throw std::runtime_error(std::string("missing Metal shader ") + names[i]);
             pipes[i] = NS::TransferPtr(device->newComputePipelineState(function.get(), &error));
@@ -64,6 +68,11 @@ struct Metal {
         }
         if (q8_gemv_packed && pipes[size_t(Op::Matvec)]->threadExecutionWidth() != 32)
             throw std::runtime_error("packed Q8 GEMV requires 32 SIMD lanes");
+        if (q8_lm_head_split) {
+            auto* pipeline = pipes[size_t(Op::SplitLmHead)].get();
+            if (pipeline->threadExecutionWidth() != 32 || pipeline->maxTotalThreadsPerThreadgroup() < 128)
+                throw std::runtime_error("split Q8 LM head requires four 32-lane SIMD groups");
+        }
     }
 
     static NS::String* string(const char* s) { return NS::String::string(s, NS::UTF8StringEncoding); }
@@ -125,6 +134,8 @@ struct Metal {
             U rows_per_group = op == Op::Matvec && q8_gemv_packed ? 4 * simdgroups : simdgroups;
             encoder->dispatchThreadgroups(MTL::Size((count + rows_per_group - 1) / rows_per_group, 1, 1),
                                           MTL::Size(width * simdgroups, 1, 1));
+        } else if (op == Op::SplitLmHead) {
+            encoder->dispatchThreadgroups(MTL::Size((count + 1) / 2, 1, 1), MTL::Size(128, 1, 1));
         } else if (op == Op::Matmul) {
             encoder->dispatchThreadgroups(MTL::Size((count + 15) / 16, (a.p + 7) / 8, 1),
                                           MTL::Size(128, 1, 1));
