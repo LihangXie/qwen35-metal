@@ -66,6 +66,20 @@ python3 tools/benchmark.py --model weights/qwen35-bf16.bin --prefill-chunk 32 --
   --output build/mt-bench-bf16-gdn-block.json
 ```
 
+### llama.cpp 单请求 decode 对照
+
+Apple M4，按 MT-Bench 三个代表长度配对。外部结果用合成 token，单独计时 15 个 decode 步，显示五次重复的均值 ± 标准差。本项目使用实际 MT-Bench prompt 和常规生成计时。
+
+| MT-Bench 题号 | 上下文 token | 本项目 Q8 Metal（tok/s） | llama.cpp Q8_0（tok/s） | llama.cpp Q4_K_M（tok/s） | 外部 Q8 / 本项目 Q8 | 外部 Q4 / 外部 Q8 |
+|---|---:|---:|---:|---:|---:|---:|
+| 81 | 34 | 43.85 | 87.50 ± 0.15 | 111.86 ± 0.96 | 2.00× | 1.28× |
+| 131 | 188 | 45.54 | 87.23 ± 0.05 | 105.14 ± 10.21 | 1.92× | 1.21× |
+| 140 | 355 | 43.97 | 87.21 ± 0.35 | 110.95 ± 2.10 | 1.98× | 1.27× |
+
+外部 Q8 的生成吞吐为本项目同期 Q8 的 1.92～2.00 倍。同一外部引擎里，Q4_K_M 比 Q8_0 快 20.5%～27.8%。下一步先定位 Q8 路径的性能差距。
+
+[原始 llama-bench 数据](benchmarks/results/llama-bench-qwen35-q8-q4.json) · [对照配置与分析](docs/optimization-log/008-llama-cpp-reference.md)
+
 ### Decode profiling
 
 [分段及逐算子计时](docs/optimization-log/006-decode-profiling.md)覆盖模型层、LM head 和 CPU argmax。使用 `--profile-decode stages|ops`，可用 `--question-id` 选择已固定的 MT-Bench 题目。
