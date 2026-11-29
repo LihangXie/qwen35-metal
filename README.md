@@ -72,12 +72,14 @@ python3 tools/benchmark.py --model weights/qwen35-bf16.bin --prefill-chunk 32 --
 
 ### Q8 GEMV 对照
 
-| Metal Q8，24 题 | TPOT 均值（ms） | ITL p95（ms） | 持续生成（tok/s） |
-|---|---:|---:|---:|
-| 原 GEMV | 21.78 | 23.01 | 45.92 |
-| 向量化 GEMV（`--q8-gemv-packed`） | 待测 | 待测 | 待测 |
+| Metal Q8，24 题 | TTFT p50（ms） | TPOT 均值（ms） | ITL p95（ms） | 持续生成（tok/s） |
+|---|---:|---:|---:|---:|
+| 原 GEMV | 616.93 | 21.83 | 23.12 | 45.80 |
+| 向量化 GEMV（`--q8-gemv-packed`） | 601.76 | 21.59 | 23.26 | 46.31 |
 
-[数值验收及同权重 A/B 命令](docs/optimization-log/007-q8-packed-gemv.md)。
+同轮 A/B 使用同一份 Q8 权重。向量化 GEMV 的平均 TPOT 下降 1.1%，ITL p95 上升 0.6%。原 GEMV 继续作为默认。
+
+[原 GEMV 数据](benchmarks/results/mt-bench-q8-gemv-original.json) · [向量化 GEMV 数据](benchmarks/results/mt-bench-q8-gemv-packed.json) · [数值验收及 A/B 命令](docs/optimization-log/007-q8-packed-gemv.md)
 
 ## 优化日志
 

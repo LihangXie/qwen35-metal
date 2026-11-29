@@ -26,6 +26,23 @@ p="$HOME/project/macOcr/vllm-mlx/.venv/bin/python"
   --output build/mt-bench-q8-gemv-packed.json
 ```
 
-验收先比较 FP32 logits 和 greedy token，再比较同一份 Q8 权重的两组 TPOT、ITL、持续生成吞吐和 TTFT。原 Q8 kernel 的历史 24 题 TPOT 均值为 21.78 ms，ITL p95 为 23.01 ms，持续生成吞吐为 45.92 tok/s。向量化 kernel 的 Metal 数值及性能实测待完成。
+验收先比较 FP32 logits 和 greedy token，再比较同一份 Q8 权重的两组 TPOT、ITL、持续生成吞吐和 TTFT。原 Q8 kernel 的历史 24 题 TPOT 均值为 21.78 ms，ITL p95 为 23.01 ms，持续生成吞吐为 45.92 tok/s。
 
-宿主 C++ CPU 和 Metal 两个目标均构建通过。完整模型的 CPU BF16/Q8 各通过 11/11 个位置的 greedy 核对，logits 最大绝对误差分别为 9.01e-5 和 1.09e-4。CPU 模拟另核对了 36 字节 Q8 块寻址、有符号权重、8 lane 规约及尾部输出行。当前进程无法创建设备，Metal shader 编译及 GPU A/B 由实机验收。
+宿主 C++ CPU 和 Metal 两个目标均构建通过。完整模型的 CPU BF16/Q8 各通过 11/11 个位置的 greedy 核对，logits 最大绝对误差分别为 9.01e-5 和 1.09e-4。CPU 模拟另核对了 36 字节 Q8 块寻址、有符号权重、8 lane 规约及尾部输出行。以下 GPU A/B 来自 Apple Silicon 实机。两份性能报告只记录计时，logits 验收结果另由上面的验证命令输出。
+
+## 实机 A/B
+
+两轮均关闭 profiling，使用相同的 24 题和 1,428 个输入 token，每题生成 16 个 token。原 GEMV 和向量化 GEMV 各运行一轮，按题目 ID 配对。
+
+| 指标 | 原 GEMV | 向量化 GEMV | 变化 |
+|---|---:|---:|---:|
+| TPOT 均值（ms） | 21.83 | 21.59 | −1.09% |
+| TPOT p95（ms） | 22.80 | 22.59 | −0.92% |
+| ITL p95（ms） | 23.12 | 23.26 | +0.60% |
+| 持续生成（tok/s） | 45.80 | 46.31 | +1.11% |
+| TTFT p50（ms） | 616.93 | 601.76 | −2.46% |
+| TTFT p95（ms） | 3328.34 | 3301.19 | −0.82% |
+
+24 题中有 16 题的平均 TPOT 下降。平均每 token 节省 0.24 ms，ITL p95 增加 0.14 ms。单轮 A/B 受运行波动影响，原 kernel 继续作为默认。
+
+[原 GEMV 数据](../../benchmarks/results/mt-bench-q8-gemv-original.json) · [向量化 GEMV 数据](../../benchmarks/results/mt-bench-q8-gemv-packed.json)
