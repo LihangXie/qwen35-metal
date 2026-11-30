@@ -67,3 +67,34 @@ done
 BF16 SIMD 端到端吞吐提高 6.6%。Head 达到 90 GB/s 的形状级目标。Q8 planar 在 down 显著改善，gate 的耗时反而增加约 22%。这组单算子数据进一步支持按形状比较 kernel。CPU 编码不到 0.1 ms/token，GPU span 占大部分整步时间。两种模式都有 471 次 dispatch，全部显式 barrier 与实际 GPU 空档的关系仍需 trace。
 
 原始 `p0-gemv-*.json` 与端到端 `p0-*.json` 保存在 [benchmarks/results](benchmarks/results/)。
+
+## Q8 Decode 分项计时
+
+现有 Q8 planar 24 题报告的 TPOT 是 19.8269 ms，GPU command-buffer span 是 19.1066 ms，两者相差 0.7203 ms/token。这个差值包含 CPU 采样、编码、提交及同步等 GPU span 外开销。独立 LM Head 微基准为 2.955 ms，其运行条件与完整 decode 有差异。
+
+用同一权重和 24 题重跑基线与采样组。每步保持一个 command buffer 和一次等待。采样组在主体 GEMV、LM Head 和其余算子的切换处划分 compute pass，用 Metal GPU 时间戳量出 GEMV 和 head 的区间。先比较两组 GPU span 和生成 token，再解释分项结果。增加的 pass 边界可能改变 GPU 调度，差异应和分项数据一起记录。
+
+```sh
+p="$HOME/project/macOcr/vllm-mlx/.venv/bin/python"
+model=weights/qwen35-q8-planar.bin
+"$p" tools/benchmark.py --model "$model" --q8-fast --runtime-stats \
+  --output build/q8-budget-base.json &&
+"$p" tools/benchmark.py --model "$model" --q8-fast --runtime-stats \
+  --profile-decode budget --output build/q8-budget-sampled.json &&
+jq -es '
+  (.[0].groups[0]) as $base | (.[1].groups[0]) as $sample |
+  if [$base.requests[].generated_ids] != [$sample.requests[].generated_ids] then
+    error("generated tokens differ")
+  else
+    {
+      baseline_tpot_ms: $base.summary.tpot_ms.mean,
+      baseline_gpu_ms: $base.summary.runtime.decode.gpu_ms,
+      sampled: $sample.summary.decode_profile.ms_per_token
+    }
+  end
+' build/q8-budget-base.json build/q8-budget-sampled.json
+```
+
+结果单位为 ms/token，分母是首 token 后的 360 步。采样组的 `host_ms` 为单步墙钟减 GPU span，墙钟到 CPU argmax 结束为止。 `gpu_other_ms` 为 GPU span 减去 `lm_head_ms` 和 `body_gemv_ms`，包含 GDN、Attention、Norm、RoPE、Add、Embedding 和未计入 GEMV/head pass 的 GPU 空档。GEMV/head pass 内的空档计入各自区间。读取计数器的开销单列为 `counter_read_ms`，发生在 `wall_ms` 计时结束后，因此采样组以 `wall_ms` 为整步口径。
+
+[Metal GPU 计数器采样边界](https://developer.apple.com/documentation/metal/mtlcountersamplingpoint) · [GPU 时间戳换算](https://developer.apple.com/documentation/metal/converting-gpu-timestamps-into-cpu-time)

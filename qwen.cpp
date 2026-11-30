@@ -168,8 +168,10 @@ struct RuntimeStats {
 
 struct DecodeProfile {
     bool per_op;
+    bool budget;
     U steps = 0;
     double layers_ms = 0, lm_head_ms = 0, argmax_ms = 0, wall_ms = 0;
+    double gpu_ms = 0, body_gemv_ms = 0, counter_read_ms = 0;
     std::array<double, size_t(Op::Count)> op_ms{};
     std::array<U, size_t(Op::Count)> op_calls{};
 
@@ -186,6 +188,16 @@ struct DecodeProfile {
     }
 
     void print(bool metal) const {
+        if (budget) {
+            std::cerr << "PROFILE {\"timing\":\"gpu_compute_pass_counters\",\"mode\":\"budget\",\"steps\":" << steps
+                      << ",\"wall_ms\":" << wall_ms << ",\"gpu_ms\":" << gpu_ms
+                      << ",\"host_ms\":" << wall_ms - gpu_ms << ",\"lm_head_ms\":" << lm_head_ms
+                      << ",\"body_gemv_ms\":" << body_gemv_ms
+                      << ",\"gpu_other_ms\":" << gpu_ms - lm_head_ms - body_gemv_ms
+                      << ",\"argmax_ms\":" << argmax_ms << ",\"counter_read_ms\":" << counter_read_ms
+                      << ",\"ops\":{}}\n";
+            return;
+        }
         constexpr const char* names[] = {
             "embed", "gemv", "norm", "rope", "copy", "scores", "softmax", "context",
             "add", "swiglu", "sigmoid_gate", "conv", "l2", "decay", "delta", "gemm", "delta_block", "fused_mlp", "split_gemv", "planar_simd_gemv", "argmax_tiles", "argmax_finish", "bf16_simd_gemv"
@@ -695,7 +707,7 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
     auto reset = [&] { std::fill(b.data() + s.history, b.data() + s.size, 0.0f); };
     reset();
     std::vector<double> token_ms;
-    DecodeProfile profile{.per_op=o.profile_decode == "ops"};
+    DecodeProfile profile{.per_op=o.profile_decode == "ops", .budget=o.profile_decode == "budget"};
     if (o.benchmark) {
         size_t warmup = std::min<size_t>(o.prefill_chunk, o.prompt.size());
         s.forward(b, model, std::span(o.prompt).first(warmup), 0, context, true);
@@ -753,6 +765,9 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
                 ++profile.steps;
             }
             done = emit(o.benchmark ? elapsed_ms(start) : 0.0);
+            if constexpr (requires { b.collect_budget(); }) {
+                if (b.profile && profile.budget) b.collect_budget();
+            }
         }
     }
     if (o.logits) {
@@ -834,7 +849,7 @@ int main(int argc, char** argv) try {
         std::cerr << "usage: qwen MODEL [--backend cpu|metal|metal-step] [--generate N] "
                      "[--eos ID] [--logits FILE] [--benchmark] [--prefill-chunk N] [--gdn-block] [--gdn-single] "
                      "[--gemv-bench head|gate|down] [--gemv-repeat N] "
-                     "[--q8-gemv-packed] [--q8-fused-mlp] [--q8-lm-head-split] [--q8-fast] [--bf16-gemv] [--decode-batch N] [--runtime-stats] [--profile-decode stages|ops] TOKEN...\n";
+                     "[--q8-gemv-packed] [--q8-fused-mlp] [--q8-lm-head-split] [--q8-fast] [--bf16-gemv] [--decode-batch N] [--runtime-stats] [--profile-decode stages|ops|budget] TOKEN...\n";
         return 2;
     }
     Options options;
@@ -905,10 +920,14 @@ int main(int argc, char** argv) try {
     if (options.runtime_stats && (!options.benchmark ||
         (options.backend != "metal" && options.backend != "metal-step")))
         throw std::runtime_error("--runtime-stats requires a Metal backend and --benchmark");
-    if (!options.profile_decode.empty() && (options.profile_decode != "stages" && options.profile_decode != "ops"))
-        throw std::runtime_error("decode profiling mode must be stages or ops");
+    if (!options.profile_decode.empty() && options.profile_decode != "stages" &&
+        options.profile_decode != "ops" && options.profile_decode != "budget")
+        throw std::runtime_error("decode profiling mode must be stages, ops, or budget");
     if (!options.profile_decode.empty() && (!options.benchmark || options.backend == "metal-step"))
         throw std::runtime_error("decode profiling requires --benchmark and the cpu or metal backend");
+    if (options.profile_decode == "budget" &&
+        (options.backend != "metal" || !model.c.quantized() || model.c.int4() || options.q8_fused_mlp))
+        throw std::runtime_error("decode budget requires Metal and Q8 weights with separate MLP projections");
     if (!options.decode_batch || options.decode_batch > 8)
         throw std::runtime_error("decode batch must be between 1 and 8");
     if (options.decode_batch > 1 &&
@@ -966,6 +985,7 @@ int main(int argc, char** argv) try {
     } else if (options.backend == "metal" || options.backend == "metal-step") {
         Metal backend(model, state.size, options.backend == "metal-step",
                       options.q8_gemv_packed, options.q8_fused_mlp, options.q8_lm_head_split, options.q8_fast, options.decode_batch > 1, options.bf16_gemv);
+        if (options.profile_decode == "budget") backend.init_budget();
         infer(backend, model, state, options, context);
 #endif
     } else {

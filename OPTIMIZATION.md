@@ -26,3 +26,7 @@ CPU 和 Metal 宿主程序构建通过，BF16、原 Q8、planar Q8 的 CPU fixtu
 ## 本次 P0-2
 
 离线 packer 和 CPU reference 支持 group64。Metal 的多行 SIMD GEMV 与现有 tiled GEMM 在 kernel 内解包、应用 scale 并累加。完整模型的全 Q4 文件为 424,934,752 字节。固定 11-token CPU 对拍的 logits 最大误差为 1.18e-4，贪心 top-1 为 11/11（相对于同格式反量化参考）。相对 BF16 的该样例 top-1 为 6/11，需用固定评测集测量质量。GPU 数值、速度和质量挑战目标均待验。
+
+## Q8 Decode 分项诊断
+
+基线提交为 `9b45628`。`metal_backend.hpp::Metal::open_encoder` 和 `collect_budget` 为主体 GEMV 与 LM Head 采集 GPU 时间戳。`qwen.cpp::DecodeProfile` 与 `tools/benchmark.py::summarize` 汇总每 token 的 Host、LM Head、主体 GEMV 和 GPU 剩余时间。测量模式保留每步一次提交及一次等待，另计计数器读取开销。基线与采样组的 GPU span、生成 token 和分项时间一起验收。详见 [运行命令和计时口径](BENCHMARK.md#q8-decode-分项计时)。

@@ -28,6 +28,13 @@ struct Metal {
     Clock::time_point encoding_start{};
     DecodeProfile* profile = nullptr;
     bool lm_head = false;
+    enum class Pass { Other, BodyGemv, Head };
+    static constexpr size_t max_timed_passes = 512;
+    NS::SharedPtr<MTL::CounterSampleBuffer> timestamps;
+    std::array<Pass, max_timed_passes> timed_passes{};
+    size_t timed_pass_count = 0;
+    Pass current_pass = Pass::Other;
+    MTL::Timestamp cpu_before = 0, gpu_before = 0, cpu_after = 0, gpu_after = 0;
 
     Metal(const Model& model, U size, bool step, bool q8_gemv_packed, bool q8_fused_mlp,
           bool q8_lm_head_split, bool q8_fast, bool batched_decode, bool bf16_gemv)
@@ -111,19 +118,59 @@ struct Metal {
     }
 
     float* data() { return static_cast<float*>(scratch->contents()); }
+
+    void init_budget() {
+        if (!device->supportsCounterSampling(MTL::CounterSamplingPointAtStageBoundary))
+            throw std::runtime_error("Metal stage-boundary counter sampling unavailable");
+        auto* sets = device->counterSets();
+        for (NS::UInteger i = 0; sets && i < sets->count(); ++i) {
+            auto* set = sets->object<MTL::CounterSet>(i);
+            if (!set->name()->isEqualToString(MTL::CommonCounterSetTimestamp)) continue;
+            auto desc = NS::TransferPtr(MTL::CounterSampleBufferDescriptor::alloc()->init());
+            desc->setCounterSet(set);
+            desc->setStorageMode(MTL::StorageModeShared);
+            desc->setSampleCount(2 * max_timed_passes);
+            NS::Error* error = nullptr;
+            timestamps = NS::TransferPtr(device->newCounterSampleBuffer(desc.get(), &error));
+            if (!timestamps) fail("cannot allocate GPU timestamp counters", error);
+            return;
+        }
+        throw std::runtime_error("Metal timestamp counter set unavailable");
+    }
+
+    void open_encoder(Pass pass) {
+        auto dispatch = q8_fast && !submit_per_op() ? MTL::DispatchTypeConcurrent : MTL::DispatchTypeSerial;
+        if (pass == Pass::Other) {
+            encoder = dispatch == MTL::DispatchTypeConcurrent
+                ? command->computeCommandEncoder(dispatch) : command->computeCommandEncoder();
+        } else {
+            if (timed_pass_count == timed_passes.size())
+                throw std::runtime_error("decode budget timestamp buffer is full");
+            auto desc = NS::TransferPtr(MTL::ComputePassDescriptor::alloc()->init());
+            desc->setDispatchType(dispatch);
+            auto* attachment = desc->sampleBufferAttachments()->object(0);
+            attachment->setSampleBuffer(timestamps.get());
+            attachment->setStartOfEncoderSampleIndex(2 * timed_pass_count);
+            attachment->setEndOfEncoderSampleIndex(2 * timed_pass_count + 1);
+            timed_passes[timed_pass_count++] = pass;
+            encoder = command->computeCommandEncoder(desc.get());
+        }
+        if (!encoder) throw std::runtime_error("cannot create Metal compute encoder");
+        encoder->setBuffer(scratch.get(), 0, 0);
+        encoder->setBuffer(weights.get(), 0, 1);
+        current_pass = pass;
+    }
+
     void open_command() {
         if (stats) encoding_start = Clock::now();
         command = queue->commandBuffer();
         if (!command) throw std::runtime_error("cannot create Metal command buffer");
-        encoder = q8_fast && !submit_per_op()
-            ? command->computeCommandEncoder(MTL::DispatchTypeConcurrent)
-            : command->computeCommandEncoder();
-        if (!encoder) throw std::runtime_error("cannot create Metal compute encoder");
-        encoder->setBuffer(scratch.get(), 0, 0);
-        encoder->setBuffer(weights.get(), 0, 1);
+        open_encoder(Pass::Other);
     }
     void submit(Op op = Op::Count) {
         encoder->endEncoding();
+        bool budget = profile && profile->budget;
+        if (budget) device->sampleTimestamps(&cpu_before, &gpu_before);
         command->commit();
         if (stats) {
             stats->encode_ms += elapsed_ms(encoding_start);
@@ -131,6 +178,7 @@ struct Metal {
         }
         auto wait_start = stats ? Clock::now() : Clock::time_point{};
         command->waitUntilCompleted();
+        if (budget) device->sampleTimestamps(&cpu_after, &gpu_after);
         if (stats) {
             ++stats->syncs;
             stats->wait_ms += elapsed_ms(wait_start);
@@ -145,7 +193,8 @@ struct Metal {
                     stats->gpu_ms += ms;
                     ++stats->gpu_timed_buffers;
                 }
-                if (profile) profile->add(op, lm_head, ms);
+                if (budget) profile->gpu_ms += ms;
+                else if (profile) profile->add(op, lm_head, ms);
             } else if (profile) {
                 throw std::runtime_error("Metal GPU command timestamps unavailable");
             }
@@ -156,10 +205,11 @@ struct Metal {
     void begin() {
         token_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         lm_head = false;
+        timed_pass_count = 0;
         if (!submit_per_op()) open_command();
     }
     void begin_lm_head() {
-        if (!submit_per_op()) {
+        if (!submit_per_op() && !profile->budget) {
             submit();
             open_command();
         }
@@ -170,6 +220,32 @@ struct Metal {
         token_pool = {};
     }
 
+    void collect_budget() {
+        auto read_start = Clock::now();
+        auto read_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+        auto* data = timestamps->resolveCounterRange(NS::Range(0, 2 * timed_pass_count));
+        if (!timed_pass_count || !data ||
+            data->length() != 2 * timed_pass_count * sizeof(MTL::CounterResultTimestamp) ||
+            cpu_after <= cpu_before || gpu_after <= gpu_before)
+            throw std::runtime_error("cannot resolve Metal decode timestamp counters");
+        // The bundled metal-cpp NSData wrapper lacks the immutable bytes accessor.
+        auto bytes = reinterpret_cast<const void* (*)(const void*, SEL)>(objc_msgSend);
+        auto* samples = static_cast<const MTL::CounterResultTimestamp*>(bytes(data, sel_registerName("bytes")));
+        const double ms_per_tick = double(cpu_after - cpu_before) / double(gpu_after - gpu_before) / 1e6;
+        auto previous_end = gpu_before;
+        for (size_t i = 0; i < timed_pass_count; ++i) {
+            const auto start = samples[2 * i].timestamp, end = samples[2 * i + 1].timestamp;
+            if (start < previous_end || end <= start || end > gpu_after)
+                throw std::runtime_error("invalid Metal decode timestamp sample");
+            previous_end = end;
+            double ms = double(end - start) * ms_per_tick;
+            if (timed_passes[i] == Pass::Head) profile->lm_head_ms += ms;
+            else profile->body_gemv_ms += ms;
+        }
+        read_pool = {};
+        profile->counter_read_ms += elapsed_ms(read_start);
+    }
+
     void run(Op op, Args a, U count, bool finish_group = true) {
         // Small gate projections use the original geometry rather than a cross-group reduction.
         if (op == Op::Matvec) {
@@ -178,6 +254,15 @@ struct Metal {
             else if (q8_fast && !planar_q8 && count >= 128) op = Op::SplitMatvec;
         }
         if (submit_per_op()) open_command();
+        if (profile && profile->budget) {
+            bool gemv = op == Op::Matvec || op == Op::SplitMatvec || op == Op::PlanarSimdMatvec;
+            Pass pass = lm_head ? Pass::Head : gemv ? Pass::BodyGemv : Pass::Other;
+            if (pass != current_pass) {
+                // The directly bound shared buffers are hazard-tracked between passes.
+                encoder->endEncoding();
+                open_encoder(pass);
+            }
+        }
         auto* pipeline = pipes[size_t(op)].get();
         a.count = count;
         if (int4 && (op == Op::Embed || op == Op::Matvec || op == Op::Matmul))
