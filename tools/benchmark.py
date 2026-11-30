@@ -157,6 +157,10 @@ def summarize(rows):
                 total["ms_per_token"] += stat["ms"] / steps
         result["decode_profile"] = dict(timing=profiles[0]["timing"], mode=profiles[0]["mode"],
                                         steps=steps, ms_per_token=metrics, ops=ops)
+        if "sampled_passes" in profiles[0]:
+            result["decode_profile"]["sampled_passes_per_token"] = (
+                sum(p["sampled_passes"] for p in profiles) / steps
+            )
     return result
 
 
@@ -169,7 +173,8 @@ def main():
     parser.add_argument("--model", type=Path, action="append", help="repeat for multiple weight files")
     parser.add_argument("--prefill-chunk", type=int, choices=range(1, 33), default=1)
     parser.add_argument("--question-id", type=int, action="append", choices=IDS)
-    parser.add_argument("--profile-decode", choices=("stages", "ops", "budget"))
+    parser.add_argument("--profile-decode",
+                        choices=("stages", "ops", "budget", "budget-detail", "budget-kernels"))
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--output", type=Path, default=Path("build/mt-bench-results.json"))
     parser.add_argument("--gdn-block", action="store_true")
@@ -204,7 +209,9 @@ def main():
         parser.error("select BF16 or INT4 weights explicitly with --model for chunked prefill")
     if args.profile_decode and args.backend == "metal-step":
         parser.error("decode profiling uses cpu or metal")
-    if args.profile_decode == "budget" and (args.backend != "metal" or args.q8_fused_mlp):
+    if args.profile_decode in ("budget", "budget-detail", "budget-kernels") and (
+        args.backend != "metal" or args.q8_fused_mlp
+    ):
         parser.error("decode budget requires Metal and separate MLP projections")
     question_ids = tuple(dict.fromkeys(args.question_id)) if args.question_id else IDS
     requests = load_requests(args.dataset, args.checkpoint, question_ids)

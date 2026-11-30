@@ -98,3 +98,24 @@ jq -es '
 结果单位为 ms/token，分母是首 token 后的 360 步。采样组的 `host_ms` 为单步墙钟减 GPU span，墙钟到 CPU argmax 结束为止。 `gpu_other_ms` 为 GPU span 减去 `lm_head_ms` 和 `body_gemv_ms`，包含 GDN、Attention、Norm、RoPE、Add、Embedding 和未计入 GEMV/head pass 的 GPU 空档。GEMV/head pass 内的空档计入各自区间。读取计数器的开销单列为 `counter_read_ms`，发生在 `wall_ms` 计时结束后，因此采样组以 `wall_ms` 为整步口径。
 
 [Metal GPU 计数器采样边界](https://developer.apple.com/documentation/metal/mtlcountersamplingpoint) · [GPU 时间戳换算](https://developer.apple.com/documentation/metal/converting-gpu-timestamps-into-cpu-time)
+
+## Q8 GPU 剩余时间拆分
+
+M4 上的 24 题 `budget` 运行覆盖 360 个 decode 步，平均 GPU span 20.8401 ms/token。Head 3.1055 ms、主体 GEMV 6.7039 ms、GPU 剩余 11.0307 ms。Host 为 1.3222 ms，其中 CPU argmax 0.1373 ms。原跑 GPU span 为 19.1066 ms，采样运行比原跑多 1.7335 ms。
+
+```sh
+QWEN_PYTHON="$HOME/project/macOcr/vllm-mlx/.venv/bin/python" sh tools/decode_breakdown.sh
+```
+
+脚本以 34、188、355 输入 token 三道固定问题跑无采样、按桶采样和逐 kernel 采样，每组 45 步。每步一个 command buffer、一次等待。生成 token 必须一致。原始 JSON 写入 `build/q8-other-{base,detail,kernels}.json`。
+
+| 字段 | 范围 |
+|---|---|
+| `gdn_ms` | 18 层的 Conv1D（含 SiLU）、衰减与门控、Delta Rule 与状态更新 |
+| `full_attention_ms` | 6 层的 Q 与门控切分、KV 写入、Score、Softmax、Context、输出门控 |
+| `misc_ms` | Embedding、所有 RMSNorm 和 L2 Norm、RoPE、SwiGLU、Add |
+| `between_pass_ms` | 当前运行的 GPU span 减去 GEMV、Head 和三个桶的 GPU pass span |
+
+`budget-detail` 合并连续同类 dispatch。桶内短空档计入该桶。`budget-kernels` 为每个 dispatch 建一个计时 pass，`ops` 中记录各 kernel 名称的累计 pass 时间。这会改变原命令流的重叠和 encoder 切换成本，因此 `between_pass_ms` 是采样运行里的未覆盖时间。判断原版的真实 kernel Gap 时，在原版命令流的 GPU 时间线上把同一 command buffer 内各 kernel 的 GPU 执行区间取并集，再从该 command buffer 的 GPU span 中扣除。如果 trace 只有 encoder 边界，只能得到 encoder 级 Gap。定位热点时一并看脚本输出的 `gpu_delta_vs_baseline_ms`。
+
+[Apple GPU 时间线及重叠](https://developer.apple.com/documentation/xcode/analyzing-apple-gpu-performance-using-a-visual-timeline)

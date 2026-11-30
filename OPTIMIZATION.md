@@ -30,3 +30,5 @@ CPU 和 Metal 宿主程序构建通过，BF16、原 Q8、planar Q8 的 CPU fixtu
 ## Q8 Decode 分项诊断
 
 基线提交为 `9b45628`。`metal_backend.hpp::Metal::open_encoder` 和 `collect_budget` 为主体 GEMV 与 LM Head 采集 GPU 时间戳。`qwen.cpp::DecodeProfile` 与 `tools/benchmark.py::summarize` 汇总每 token 的 Host、LM Head、主体 GEMV 和 GPU 剩余时间。测量模式保留每步一次提交及一次等待，另计计数器读取开销。基线与采样组的 GPU span、生成 token 和分项时间一起验收。详见 [运行命令和计时口径](BENCHMARK.md#q8-decode-分项计时)。
+
+基于 `df9fcf2` 的下一次诊断增加 GDN、Full Attention、杂项与 pass 间空档，并提供逐 dispatch 采样。GEMV 和其他 shader 沿用原实现。脚本汇总三种运行的结果与采样扰动，四项新计时待 M4 实机验收。[拆分与复现](BENCHMARK.md#q8-gpu-剩余时间拆分)

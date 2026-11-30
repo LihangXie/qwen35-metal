@@ -28,10 +28,11 @@ struct Metal {
     Clock::time_point encoding_start{};
     DecodeProfile* profile = nullptr;
     bool lm_head = false;
-    enum class Pass { Other, BodyGemv, Head };
+    enum class Pass { Other, BodyGemv, Head, Gdn, Attention, Misc };
     static constexpr size_t max_timed_passes = 512;
     NS::SharedPtr<MTL::CounterSampleBuffer> timestamps;
     std::array<Pass, max_timed_passes> timed_passes{};
+    std::array<Op, max_timed_passes> timed_ops{};
     size_t timed_pass_count = 0;
     Pass current_pass = Pass::Other;
     MTL::Timestamp cpu_before = 0, gpu_before = 0, cpu_after = 0, gpu_after = 0;
@@ -138,7 +139,7 @@ struct Metal {
         throw std::runtime_error("Metal timestamp counter set unavailable");
     }
 
-    void open_encoder(Pass pass) {
+    void open_encoder(Pass pass, Op op = Op::Count) {
         auto dispatch = q8_fast && !submit_per_op() ? MTL::DispatchTypeConcurrent : MTL::DispatchTypeSerial;
         if (pass == Pass::Other) {
             encoder = dispatch == MTL::DispatchTypeConcurrent
@@ -152,6 +153,7 @@ struct Metal {
             attachment->setSampleBuffer(timestamps.get());
             attachment->setStartOfEncoderSampleIndex(2 * timed_pass_count);
             attachment->setEndOfEncoderSampleIndex(2 * timed_pass_count + 1);
+            timed_ops[timed_pass_count] = op;
             timed_passes[timed_pass_count++] = pass;
             encoder = command->computeCommandEncoder(desc.get());
         }
@@ -165,7 +167,8 @@ struct Metal {
         if (stats) encoding_start = Clock::now();
         command = queue->commandBuffer();
         if (!command) throw std::runtime_error("cannot create Metal command buffer");
-        open_encoder(Pass::Other);
+        if (profile && profile->detailed_budget()) encoder = nullptr;
+        else open_encoder(Pass::Other);
     }
     void submit(Op op = Op::Count) {
         encoder->endEncoding();
@@ -239,11 +242,38 @@ struct Metal {
                 throw std::runtime_error("invalid Metal decode timestamp sample");
             previous_end = end;
             double ms = double(end - start) * ms_per_tick;
-            if (timed_passes[i] == Pass::Head) profile->lm_head_ms += ms;
-            else profile->body_gemv_ms += ms;
+            switch (timed_passes[i]) {
+                case Pass::Head: profile->lm_head_ms += ms; break;
+                case Pass::BodyGemv: profile->body_gemv_ms += ms; break;
+                case Pass::Gdn: profile->gdn_ms += ms; break;
+                case Pass::Attention: profile->attention_ms += ms; break;
+                case Pass::Misc: profile->misc_ms += ms; break;
+                case Pass::Other: break;
+            }
+            Op op = timed_ops[i];
+            if (op != Op::Count) {
+                profile->op_ms[size_t(op)] += ms;
+                ++profile->op_calls[size_t(op)];
+            }
         }
+        profile->sampled_passes += static_cast<U>(timed_pass_count);
         read_pool = {};
         profile->counter_read_ms += elapsed_ms(read_start);
+    }
+
+    Pass profile_pass(Op op) const {
+        if (lm_head) return Pass::Head;
+        if (op == Op::Matvec || op == Op::SplitMatvec || op == Op::PlanarSimdMatvec)
+            return Pass::BodyGemv;
+        if (!profile->detailed_budget()) return Pass::Other;
+        switch (op) {
+            case Op::Conv: case Op::Decay: case Op::Delta: case Op::DeltaBlock:
+                return Pass::Gdn;
+            case Op::Copy: case Op::Scores: case Op::Softmax: case Op::Context: case Op::SigmoidGate:
+                return Pass::Attention;
+            default:
+                return Pass::Misc;
+        }
     }
 
     void run(Op op, Args a, U count, bool finish_group = true) {
@@ -255,12 +285,12 @@ struct Metal {
         }
         if (submit_per_op()) open_command();
         if (profile && profile->budget) {
-            bool gemv = op == Op::Matvec || op == Op::SplitMatvec || op == Op::PlanarSimdMatvec;
-            Pass pass = lm_head ? Pass::Head : gemv ? Pass::BodyGemv : Pass::Other;
-            if (pass != current_pass) {
+            Pass pass = profile_pass(op);
+            bool kernels = profile->kernel_passes();
+            if (!encoder || pass != current_pass || kernels) {
                 // The directly bound shared buffers are hazard-tracked between passes.
-                encoder->endEncoding();
-                open_encoder(pass);
+                if (encoder) encoder->endEncoding();
+                open_encoder(pass, kernels ? op : Op::Count);
             }
         }
         auto* pipeline = pipes[size_t(op)].get();
