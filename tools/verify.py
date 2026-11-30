@@ -125,7 +125,10 @@ def main():
     parser.add_argument("--q8-lm-head-split", action="store_true")
     parser.add_argument("--q8-fast", action="store_true")
     parser.add_argument("--decode-batch", type=int, choices=range(1, 9), default=1)
+    parser.add_argument("--bf16-gemv", action="store_true")
     args = parser.parse_args()
+    if args.bf16_gemv and (args.q8 or args.q8_planar or args.both):
+        parser.error("--bf16-gemv requires BF16")
     q8_options = (
         ("--q8-gemv-packed", args.q8_gemv_packed),
         ("--q8-fused-mlp", args.q8_fused_mlp),
@@ -135,6 +138,8 @@ def main():
     extra_flags = q8_flags.copy()
     if args.q8_fast:
         extra_flags.append("--q8-fast")
+    if args.bf16_gemv:
+        extra_flags.append("--bf16-gemv")
     if args.gdn_single:
         extra_flags.append("--gdn-single")
     backends = args.backend or (["metal"] if extra_flags or args.decode_batch > 1 else ["cpu"])

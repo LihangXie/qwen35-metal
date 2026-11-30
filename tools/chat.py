@@ -22,6 +22,7 @@ def main():
     parser.add_argument("--q8-lm-head-split", action="store_true")
     parser.add_argument("--q8-fast", action="store_true")
     parser.add_argument("--decode-batch", type=int, choices=range(1, 9), default=1)
+    parser.add_argument("--bf16-gemv", action="store_true")
     args = parser.parse_args()
     if args.decode_batch > 1 and args.backend != "metal":
         parser.error("--decode-batch greater than 1 requires the metal backend")
@@ -49,6 +50,8 @@ def main():
         cmd.append("--q8-fused-mlp")
     if args.q8_lm_head_split:
         cmd.append("--q8-lm-head-split")
+    if args.bf16_gemv:
+        cmd.append("--bf16-gemv")
     if args.q8_fast:
         cmd.append("--q8-fast")
     ids = [int(line) for line in subprocess.check_output(cmd, text=True).splitlines()]

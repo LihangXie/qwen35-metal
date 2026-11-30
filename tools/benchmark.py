@@ -47,9 +47,13 @@ def load_requests(dataset, checkpoint, question_ids=IDS):
 
 
 def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode,
-                q8_gemv_packed=False, q8_fused_mlp=False, q8_lm_head_split=False, gdn_single=False, q8_fast=False, decode_batch=1):
+                q8_gemv_packed=False, q8_fused_mlp=False, q8_lm_head_split=False, gdn_single=False, q8_fast=False, decode_batch=1, bf16_gemv=False, runtime_stats=False):
     cmd = [str(binary.resolve()), str(model), "--backend", backend, "--benchmark",
            "--prefill-chunk", str(chunk), "--generate", str(OUTPUT_TOKENS), *map(str, ids)]
+    if bf16_gemv:
+        cmd.append("--bf16-gemv")
+    if runtime_stats:
+        cmd.append("--runtime-stats")
     if decode_batch > 1:
         cmd += ["--decode-batch", str(decode_batch)]
     if block_gdn:
@@ -79,6 +83,11 @@ def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode,
     marks = values.pop("token_ms")
     if len(tokens) != OUTPUT_TOKENS or len(marks) != OUTPUT_TOKENS:
         raise ValueError("engine did not generate the fixed number of tokens")
+    prefill_ms = values.get("prefill_to_logits_ms")
+    if prefill_ms is not None:
+        if prefill_ms <= 0 or prefill_ms > marks[0]:
+            raise ValueError("invalid prefill measurement")
+        values["prefill_tok_s"] = 1000 * len(ids) / prefill_ms
     gaps = [end - begin for begin, end in zip(marks, marks[1:])]
     if marks[0] <= 0 or marks[-1] <= marks[0] or any(gap < 0 or (gap == 0 and decode_batch == 1) for gap in gaps):
         raise ValueError("invalid time measurements")
@@ -124,6 +133,17 @@ def summarize(rows):
         peak_rss_bytes=max(row["peak_rss_bytes"] for row in rows),
         max_scratch_bytes=max(row["scratch_bytes"] for row in rows),
     )
+    if "prefill_tok_s" in rows[0]:
+        result["prefill_tok_s"] = distribution([row["prefill_tok_s"] for row in rows])
+        result["prefill_to_logits_ms"] = distribution([row["prefill_to_logits_ms"] for row in rows])
+    if "runtime_stats" in rows[0]:
+        result["runtime"] = {}
+        for phase, tokens in (("prefill", inputs), ("decode", outputs - len(rows))):
+            records = [row["runtime_stats"][phase] for row in rows]
+            per_token = {key: sum(record[key] for record in records) / tokens for key in records[0]}
+            if per_token["gpu_timed_buffers"] != per_token["command_buffers"]:
+                per_token["gpu_ms"] = None
+            result["runtime"][phase] = per_token
     if "decode_profile" in rows[0]:
         profiles = [row["decode_profile"] for row in rows]
         steps = sum(p["steps"] for p in profiles)
@@ -159,7 +179,11 @@ def main():
     parser.add_argument("--q8-lm-head-split", action="store_true")
     parser.add_argument("--q8-fast", action="store_true")
     parser.add_argument("--decode-batch", type=int, choices=range(1, 9), default=1)
+    parser.add_argument("--bf16-gemv", action="store_true")
+    parser.add_argument("--runtime-stats", action="store_true")
     args = parser.parse_args()
+    if (args.bf16_gemv or args.runtime_stats) and args.backend == "cpu":
+        parser.error("Metal is required by --bf16-gemv and --runtime-stats")
     if args.decode_batch > 1 and (args.backend != "metal" or args.profile_decode):
         parser.error("--decode-batch greater than 1 requires metal without per-token profiling")
     if args.gdn_block and args.prefill_chunk == 1:
@@ -172,7 +196,9 @@ def main():
     if q8_feature and (args.backend == "cpu" or args.prefill_chunk > 1):
         parser.error("Q8 Metal kernel options require a Metal backend and tokenwise prefill")
     models = args.model or [Path("weights/qwen35-q8.bin")]
-    if not args.model and not q8_feature:
+    if not args.model and args.bf16_gemv:
+        models = [Path("weights/qwen35-bf16.bin")]
+    elif not args.model and not q8_feature:
         models.insert(0, Path("weights/qwen35-bf16.bin"))
     if args.prefill_chunk > 1 and not args.model:
         parser.error("select BF16 weights explicitly with --model for chunked prefill")
@@ -187,7 +213,7 @@ def main():
             for question_id, category, ids in requests:
                 row = run_request(args.binary, model, args.backend, ids, args.prefill_chunk,
                                   args.gdn_block, args.profile_decode, args.q8_gemv_packed,
-                                  args.q8_fused_mlp, args.q8_lm_head_split, args.gdn_single, args.q8_fast, args.decode_batch)
+                                  args.q8_fused_mlp, args.q8_lm_head_split, args.gdn_single, args.q8_fast, args.decode_batch, args.bf16_gemv, args.runtime_stats)
                 row.update(question_id=question_id, category=category, trial=trial + 1)
                 rows.append(row)
                 print(f"{model.stem} {len(rows)}/{len(requests) * args.repeat}: "
@@ -203,7 +229,8 @@ def main():
                   q8_fused_mlp=args.q8_fused_mlp, q8_lm_head_split=args.q8_lm_head_split,
                   backend=args.backend, prefill_chunk=args.prefill_chunk, gdn_block=args.gdn_block,
                   gdn_single=args.gdn_single, q8_fast=args.q8_fast,
-                  decode_batch=args.decode_batch, repeat=args.repeat, platform=platform.platform(), groups=groups)
+                  decode_batch=args.decode_batch, bf16_gemv=args.bf16_gemv, runtime_stats=args.runtime_stats,
+                  repeat=args.repeat, platform=platform.platform(), groups=groups)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     print(args.output)

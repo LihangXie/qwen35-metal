@@ -128,6 +128,36 @@ kernel void matvec_bf16(device float* s [[buffer(0)]], device const uchar* w [[b
     matvec_row<false>(s, w, a, 4 * group + simd, lane, width);
 }
 
+// Reuse each FP32 activation vector for four BF16 rows before the SIMD reduction.
+kernel void matvec_bf16_simd(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                             constant Args& a [[buffer(2)]], uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint first_row = group * 8 + simd * 4;
+    if (first_row >= a.count) return;
+    uint rows = min(4u, a.count - first_row);
+    uint vectors_per_row = a.n / 4;
+    device const ushort4* weights = reinterpret_cast<device const ushort4*>(w + a.w);
+    device const packed_float4* input = reinterpret_cast<device const packed_float4*>(s + a.x);
+    uint offsets[4];
+    float sum[4] = {};
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i)
+        offsets[i] = (first_row + min(i, rows - 1)) * vectors_per_row;
+    for (uint v = lane; v < vectors_per_row; v += 32) {
+        float4 x = float4(input[v]);
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            float4 values = as_type<float4>(uint4(weights[offsets[i] + v]) << 16);
+            sum[i] += dot(x, values);
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        float value = simd_sum(sum[i]);
+        if (lane == 0 && i < rows) s[a.out + first_row + i] = value;
+    }
+}
+
 kernel void matvec_q8(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
                       constant Args& a [[buffer(2)]], uint group [[threadgroup_position_in_grid]],
                       uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],

@@ -140,12 +140,24 @@ struct Model {
     }
 };
 
-enum class Op { Embed, Matvec, Norm, Rope, Copy, Scores, Softmax, Context, Add, SwiGLU, SigmoidGate, Conv, L2, Decay, Delta, Matmul, DeltaBlock, FusedMlp, SplitMatvec, PlanarSimdMatvec, ArgmaxTiles, ArgmaxFinish, Count };
+enum class Op { Embed, Matvec, Norm, Rope, Copy, Scores, Softmax, Context, Add, SwiGLU, SigmoidGate, Conv, L2, Decay, Delta, Matmul, DeltaBlock, FusedMlp, SplitMatvec, PlanarSimdMatvec, ArgmaxTiles, ArgmaxFinish, Bf16SimdMatvec, Count };
 using Clock = std::chrono::steady_clock;
 
 static double elapsed_ms(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
+
+struct RuntimeStats {
+    uint64_t command_buffers = 0, dispatches = 0, syncs = 0, barriers = 0, gpu_timed_buffers = 0;
+    double encode_ms = 0, wait_ms = 0, gpu_ms = 0;
+
+    void print(std::ostream& out) const {
+        out << "{\"command_buffers\":" << command_buffers << ",\"dispatches\":" << dispatches
+            << ",\"syncs\":" << syncs << ",\"barriers\":" << barriers
+            << ",\"gpu_timed_buffers\":" << gpu_timed_buffers << ",\"encode_ms\":" << encode_ms
+            << ",\"wait_ms\":" << wait_ms << ",\"gpu_ms\":" << gpu_ms << '}';
+    }
+};
 
 struct DecodeProfile {
     bool per_op;
@@ -169,7 +181,7 @@ struct DecodeProfile {
     void print(bool metal) const {
         constexpr const char* names[] = {
             "embed", "gemv", "norm", "rope", "copy", "scores", "softmax", "context",
-            "add", "swiglu", "sigmoid_gate", "conv", "l2", "decay", "delta", "gemm", "delta_block", "fused_mlp", "split_gemv", "planar_simd_gemv", "argmax_tiles", "argmax_finish"
+            "add", "swiglu", "sigmoid_gate", "conv", "l2", "decay", "delta", "gemm", "delta_block", "fused_mlp", "split_gemv", "planar_simd_gemv", "argmax_tiles", "argmax_finish", "bf16_simd_gemv"
         };
         static_assert(std::size(names) == size_t(Op::Count));
         std::cerr << "PROFILE {\"timing\":\"" << (metal ? "gpu_command_buffer" : "cpu_clock")
@@ -214,6 +226,7 @@ struct Cpu {
     static constexpr bool q8_fused_mlp = false;
     static constexpr bool q8_lm_head_split = false;
     static constexpr bool q8_fast = false;
+    RuntimeStats* stats = nullptr;
     const Model& model;
     std::vector<float> scratch;
     DecodeProfile* profile = nullptr;
@@ -399,6 +412,7 @@ struct Cpu {
                 run_op(Op::Delta, step, count);
             }
             break;
+        case Op::Bf16SimdMatvec:
         case Op::ArgmaxFinish:
         case Op::ArgmaxTiles:
         case Op::PlanarSimdMatvec:
@@ -637,6 +651,9 @@ struct Options {
     bool q8_fast = false;
     U prefill_chunk = 1;
     U decode_batch = 1;
+    bool bf16_gemv = false, runtime_stats = false;
+    std::string_view gemv_bench;
+    U gemv_repeat = 30;
     std::vector<U> prompt;
 };
 
@@ -665,6 +682,8 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
         reset();
         token_ms.reserve(o.generate);
     }
+    RuntimeStats prefill_stats, decode_stats;
+    double prefill_to_logits_ms = 0;
     auto start = std::chrono::steady_clock::now();
     U token = o.prompt.front();
     U steps = context - (o.generate > 0 && !o.logits ? 1 : 0);
@@ -675,6 +694,7 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
     };
     bool done = false;
     for (U pos = 0; pos < steps && !done;) {
+        if (o.runtime_stats) b.stats = pos < o.prompt.size() ? &prefill_stats : &decode_stats;
         if (o.decode_batch > 1 && pos >= o.prompt.size()) {
             U count = std::min(o.decode_batch, steps - pos);
             s.decode(b, model, token, pos, count, context);
@@ -694,6 +714,8 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
         b.profile = !o.profile_decode.empty() && pos >= o.prompt.size() ? &profile : nullptr;
         auto decode_start = b.profile ? Clock::now() : Clock::time_point{};
         s.forward(b, model, tokens, pos, context, last_prompt || o.logits, o.logits != nullptr);
+        if (o.benchmark && pos < o.prompt.size() && next == o.prompt.size())
+            prefill_to_logits_ms = elapsed_ms(start);
         pos = next;
         const float* logits = b.data() + s.logits;
         if (o.logits) {
@@ -727,18 +749,72 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
         rss *= 1024;
 #endif
         std::cerr << "BENCH {\"peak_rss_bytes\":" << rss << ",\"scratch_bytes\":"
-                  << uint64_t(s.size) * sizeof(float) << ",\"token_ms\":[";
+                  << uint64_t(s.size) * sizeof(float) << ",\"prefill_to_logits_ms\":" << prefill_to_logits_ms;
+        if (o.runtime_stats) {
+            std::cerr << ",\"runtime_stats\":{\"prefill\":";
+            prefill_stats.print(std::cerr);
+            std::cerr << ",\"decode\":";
+            decode_stats.print(std::cerr);
+            std::cerr << '}';
+        }
+        std::cerr << ",\"token_ms\":[";
         for (size_t i = 0; i < token_ms.size(); ++i)
             std::cerr << (i ? "," : "") << token_ms[i];
         std::cerr << "]}\n";
     }
 }
 
+#ifdef QWEN_METAL
+static void benchmark_gemv(const Model& model, const Options& options) {
+    const auto& c = model.c;
+    U rows, cols, offset;
+    if (options.gemv_bench == "head") {
+        rows = c.vocab; cols = c.dim; offset = model.embedding;
+    } else if (options.gemv_bench == "gate") {
+        rows = c.ff; cols = c.dim; offset = model.layers.front().gate;
+    } else if (options.gemv_bench == "down") {
+        rows = c.dim; cols = c.ff; offset = model.layers.front().down;
+    } else {
+        throw std::runtime_error("GEMV target must be head, gate or down");
+    }
+    Metal backend(model, rows + cols, false, options.q8_gemv_packed, false,
+                  options.q8_lm_head_split, options.q8_fast, false, options.bf16_gemv);
+    for (U i = 0; i < cols; ++i) backend.data()[i] = std::sin(float(i + 1) * 0.125f);
+    auto run = [&] {
+        backend.begin();
+        if (options.gemv_bench == "head" && options.q8_lm_head_split)
+            backend.run(Op::SplitMatvec, {.out=cols, .w=offset, .n=cols}, rows);
+        else
+            backend.run(Op::Matvec, {.out=cols, .w=offset, .n=cols}, rows);
+        backend.end();
+    };
+    for (U i = 0; i < 3; ++i) run();
+    RuntimeStats stats;
+    backend.stats = &stats;
+    for (U i = 0; i < options.gemv_repeat; ++i) run();
+    if (stats.gpu_timed_buffers != stats.command_buffers || stats.gpu_ms <= 0)
+        throw std::runtime_error("GEMV benchmark requires valid Metal GPU timestamps");
+    uint64_t elements = uint64_t(rows) * cols;
+    uint64_t bytes = c.quantized() ? elements / 32 * 36 : elements * 2;
+    double ms = stats.gpu_ms / options.gemv_repeat;
+    double checksum = 0;
+    for (U i = 0; i < rows; ++i) checksum += backend.data()[cols + i];
+    if (!std::isfinite(checksum)) throw std::runtime_error("GEMV output is non-finite");
+    std::cout << "{\"tensor\":\"" << options.gemv_bench << "\",\"rows\":" << rows << ",\"cols\":" << cols
+              << ",\"weight_bytes\":" << bytes << ",\"repeats\":" << options.gemv_repeat
+              << ",\"gpu_ms_mean\":" << ms << ",\"effective_weight_gb_s\":" << bytes / (ms * 1e6)
+              << ",\"checksum\":" << checksum << ",\"runtime_stats\":";
+    stats.print(std::cout);
+    std::cout << "}\n";
+}
+#endif
+
 int main(int argc, char** argv) try {
     if (argc < 3) {
         std::cerr << "usage: qwen MODEL [--backend cpu|metal|metal-step] [--generate N] "
                      "[--eos ID] [--logits FILE] [--benchmark] [--prefill-chunk N] [--gdn-block] [--gdn-single] "
-                     "[--q8-gemv-packed] [--q8-fused-mlp] [--q8-lm-head-split] [--q8-fast] [--decode-batch N] [--profile-decode stages|ops] TOKEN...\n";
+                     "[--gemv-bench head|gate|down] [--gemv-repeat N] "
+                     "[--q8-gemv-packed] [--q8-fused-mlp] [--q8-lm-head-split] [--q8-fast] [--bf16-gemv] [--decode-batch N] [--runtime-stats] [--profile-decode stages|ops] TOKEN...\n";
         return 2;
     }
     Options options;
@@ -772,12 +848,22 @@ int main(int argc, char** argv) try {
             options.q8_lm_head_split = true;
             continue;
         }
+        if (arg == "--bf16-gemv") {
+            options.bf16_gemv = true;
+            continue;
+        }
+        if (arg == "--runtime-stats") {
+            options.runtime_stats = true;
+            continue;
+        }
         if (arg == "--q8-fast") {
             options.q8_fast = true;
             continue;
         }
         if (++i >= argc) throw std::runtime_error("missing value for " + std::string(arg));
         if (arg == "--backend") options.backend = argv[i];
+        else if (arg == "--gemv-bench") options.gemv_bench = argv[i];
+        else if (arg == "--gemv-repeat") options.gemv_repeat = number(argv[i]);
         else if (arg == "--generate") options.generate = number(argv[i]);
         else if (arg == "--decode-batch") options.decode_batch = number(argv[i]);
         else if (arg == "--prefill-chunk") options.prefill_chunk = number(argv[i]);
@@ -791,7 +877,14 @@ int main(int argc, char** argv) try {
     if (options.logits && std::filesystem::equivalent(argv[1], options.logits, path_error))
         throw std::runtime_error("model and logits paths must differ");
     Model model(argv[1]);
-    if (options.prompt.empty()) throw std::runtime_error("at least one token is required");
+    if (options.gemv_bench.empty() && options.prompt.empty())
+        throw std::runtime_error("at least one token is required");
+    if (options.bf16_gemv && (model.c.quantized() ||
+        (options.backend != "metal" && options.backend != "metal-step")))
+        throw std::runtime_error("--bf16-gemv requires BF16 weights and a Metal backend");
+    if (options.runtime_stats && (!options.benchmark ||
+        (options.backend != "metal" && options.backend != "metal-step")))
+        throw std::runtime_error("--runtime-stats requires a Metal backend and --benchmark");
     if (!options.profile_decode.empty() && (options.profile_decode != "stages" && options.profile_decode != "ops"))
         throw std::runtime_error("decode profiling mode must be stages or ops");
     if (!options.profile_decode.empty() && (!options.benchmark || options.backend == "metal-step"))
@@ -830,6 +923,19 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("--gdn-single requires a Metal backend");
     if ((options.block_gdn || options.single_gdn) && options.backend != "cpu" && model.c.linear_kd != 128)
         throw std::runtime_error("Metal Gated DeltaNet block kernel requires 128 key channels");
+    if (!options.gemv_bench.empty()) {
+        if (options.backend != "metal" || options.generate || options.logits || options.benchmark ||
+            !options.profile_decode.empty() || !options.prompt.empty() || options.q8_fused_mlp)
+            throw std::runtime_error("--gemv-bench requires Metal and standalone GEMV options");
+        if (!options.gemv_repeat || options.gemv_repeat > 10000)
+            throw std::runtime_error("--gemv-repeat must be between 1 and 10000");
+#ifdef QWEN_METAL
+        benchmark_gemv(model, options);
+        return 0;
+#else
+        throw std::runtime_error("Metal backend unavailable");
+#endif
+    }
     State state(model.c, context, chunk, options.logits != nullptr, options.block_gdn,
                 options.single_gdn, options.decode_batch);
     if (options.backend == "cpu") {
@@ -838,7 +944,7 @@ int main(int argc, char** argv) try {
 #ifdef QWEN_METAL
     } else if (options.backend == "metal" || options.backend == "metal-step") {
         Metal backend(model, state.size, options.backend == "metal-step",
-                      options.q8_gemv_packed, options.q8_fused_mlp, options.q8_lm_head_split, options.q8_fast, options.decode_batch > 1);
+                      options.q8_gemv_packed, options.q8_fused_mlp, options.q8_lm_head_split, options.q8_fast, options.decode_batch > 1, options.bf16_gemv);
         infer(backend, model, state, options, context);
 #endif
     } else {

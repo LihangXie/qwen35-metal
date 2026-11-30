@@ -1,0 +1,118 @@
+{
+  "dataset": "MT-Bench",
+  "revision": "587d5cfa1609a43d192cedb8441cac3c17db105d",
+  "dataset_sha256": "119565adbab82227089cefdb44c8d7e2cf04dc0a0ec233634c82e7d4e2a944f7",
+  "question_ids": [
+    81
+  ],
+  "generated_tokens_per_request": 16,
+  "profile_decode": null,
+  "q8_gemv_packed": false,
+  "q8_fused_mlp": false,
+  "q8_lm_head_split": false,
+  "backend": "cpu",
+  "prefill_chunk": 1,
+  "gdn_block": false,
+  "gdn_single": false,
+  "q8_fast": false,
+  "decode_batch": 1,
+  "bf16_gemv": false,
+  "runtime_stats": false,
+  "repeat": 1,
+  "platform": "macOS-26.7.1-arm64-arm-64bit",
+  "groups": [
+    {
+      "model": "weights/qwen35-bf16.bin",
+      "weight_bytes": 1505783136,
+      "summary": {
+        "ttft_ms": {
+          "mean": 8389.51,
+          "p50": 8389.51,
+          "p95": 8389.51,
+          "p99": 8389.51
+        },
+        "tpot_ms": {
+          "mean": 364.4793333333334,
+          "p50": 364.4793333333334,
+          "p95": 364.4793333333334,
+          "p99": 364.4793333333334
+        },
+        "e2e_ms": {
+          "mean": 13856.7,
+          "p50": 13856.7,
+          "p95": 13856.7,
+          "p99": 13856.7
+        },
+        "process_ms": {
+          "mean": 16233.376209042035,
+          "p50": 16233.376209042035,
+          "p95": 16233.376209042035,
+          "p99": 16233.376209042035
+        },
+        "itl_ms": {
+          "mean": 364.4793333333334,
+          "p50": 364.3799999999992,
+          "p95": 366.91600000000034,
+          "p99": 368.1031999999998
+        },
+        "requests": 1,
+        "input_tokens": 34,
+        "output_tokens": 16,
+        "requests_per_s": 0.07216725482979353,
+        "input_tok_s": 2.45368666421298,
+        "output_tok_s": 1.1546760772766964,
+        "total_tok_s": 3.6083627414896764,
+        "decode_tok_s": 2.7436397857034414,
+        "peak_rss_bytes": 1530216448,
+        "max_scratch_bytes": 22986816,
+        "prefill_tok_s": {
+          "mean": 4.052742872536469,
+          "p50": 4.052742872536469,
+          "p95": 4.052742872536469,
+          "p99": 4.052742872536469
+        },
+        "prefill_to_logits_ms": {
+          "mean": 8389.38,
+          "p50": 8389.38,
+          "p95": 8389.38,
+          "p99": 8389.38
+        }
+      },
+      "requests": [
+        {
+          "peak_rss_bytes": 1530216448,
+          "scratch_bytes": 22986816,
+          "prefill_to_logits_ms": 8389.38,
+          "prefill_tok_s": 4.052742872536469,
+          "input_tokens": 34,
+          "output_tokens": 16,
+          "ttft_ms": 8389.51,
+          "itl_ms": [
+            361.78999999999905,
+            363.3700000000008,
+            366.28000000000065,
+            363.5699999999997,
+            364.3799999999992,
+            364.0,
+            365.60000000000036,
+            362.7999999999993,
+            364.40000000000146,
+            365.09999999999854,
+            363.60000000000036,
+            363.60000000000036,
+            365,
+            368.39999999999964,
+            365.3000000000011
+          ],
+          "tpot_ms": 364.4793333333334,
+          "e2e_ms": 13856.7,
+          "decode_tok_s": 2.7436397857034414,
+          "process_ms": 16233.376209042035,
+          "question_id": 81,
+          "category": "writing",
+          "trial": 1
+        }
+      ]
+    }
+  ]
+}

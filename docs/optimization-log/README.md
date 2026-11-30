@@ -20,3 +20,4 @@
 | [013](013-metal-q8-planar.md) | Q8 连续权重布局与 Metal 向量化读取 |
 | [014](014-metal-mlx-q8-gemv.md) | MLX 式 Q8 多行 SIMD GEMV |
 | [015](015-metal-decode-batch.md) | GPU greedy 与多 token Metal 提交 |
+| [016](../../OPTIMIZATION.md#本次-p0-1) | BF16 多行 SIMD GEMV 与 Metal 计量 |

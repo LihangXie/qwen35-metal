@@ -1,0 +1,24 @@
+# 优化任务与进度
+
+目标设备为 MacBook Air M4 16 GB。下列性能为挑战目标，验收采用同一机器和工作负载。
+
+| 阶段 | 实现状态 | 验收 |
+|---|---|---|
+| P0-1 Decode GEMV | 已有原版、向量化和 planar Q8。本增量新增 BF16 多行 SIMD 路径、真实矩阵微基准和命令统计。 | GEMV ≥90 GB/s，Q8 90～105 tok/s，BF16 62～66 tok/s。新路径 GPU 数值与性能待验。 |
+| P0-2 INT4 | 待实施。Group 64，矩阵与 tied head 精度配置以及 kernel 内解包。 | 约 450 MB，155～185 tok/s，固定测试集质量评估，记录相对 BF16 的困惑度差值。 |
+| P0-3 Prefill | 当前有 BF16 GEMM 和块内顺序递推。SIMD 矩阵 GEMM、量化 prefill 和 WY 并行递推待实施。 | 355-token TTFT 180～260 ms，prefill 1400～2000 tok/s，核对 cache 和 GDN 状态。 |
+| P1-1 GDN | 已有无融合原版和并行单步实验。状态布局、环形卷积和融合待实施。 | 用单项 GPU 耗时与端到端加速验收。 |
+| P1-2 融合 | 已有 gate/up/SwiGLU 实验，未观察到明显端到端提升。 | 主要融合组合待实现，dispatch 目标 <110/token。 |
+| P1-3 GPU 采样 | 批量 greedy 已有 GPU argmax 与 token feedback。 | 独立 GPU greedy、Top-K、温度和概率采样待实施。 |
+| P2 | 已有共享权重、预分配 scratch 与显式状态。 | 静态命令复用、动态生命周期压缩、异步编码、快照与输入重播待实施。 |
+| P3 | 前置条件是 checkpoint 的 MTP 权重与架构得到核实。 | 候选验证、接受率、KV 和 GDN 回滚以及加速比待实施。 |
+
+## 本次 P0-1
+
+基线提交为 `ea53840`，其后先归档三组现成的 M4 数据，再提交 P0-1 代码。核心是 `kernels.metal::matvec_bf16_simd`、`metal_backend.hpp::Metal::run`/ `submit`、`qwen.cpp::benchmark_gemv` 和 `tools/benchmark.py::summarize`。每组 32 个 lane 复用一批 FP32 激活计算四行 BF16 点积，读入四个连续 BF16 权重并在寄存器扩展；FP32 累加由 `simd_sum` 规约。该路径对输入宽度为 128 的倍数、输出不少于 128 行的矩阵启用，其他形状使用原 GEMV。
+
+Q8 的 planar SIMD 分工沿用上一阶段已实测的选择。微基准支持直接量化 GEMV 与 FP32 scale，词表矩阵仍与 embedding 权重共享。
+
+CPU 和 Metal 宿主程序构建通过，BF16、原 Q8、planar Q8 的 CPU fixture 数值回归通过。CPU 模拟验证了 BF16 多行映射与尾行，覆盖 128～3584 列，最大点积绝对误差为 3.06e-5。34-token 实际模型 CPU 冒烟跑分成功导出新 prefill 指标。当前运行环境的 Metal device 创建失败，P0-1 实机验收待完成。硬件性能、GPU 数值及计数器数据暂缺。
+
+[历史优化记录](docs/optimization-log/README.md) · [测试口径](BENCHMARK.md)
