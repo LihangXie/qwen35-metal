@@ -113,6 +113,12 @@ Metal Q8 可用 `--q8-fused-mlp` 将 gate 投影、up 投影和 SwiGLU 合为一
 
 `--gdn-single` 将并行状态递推用于单 token，支持模型现有的 Q8 和 BF16 Metal 路径。三题实测中，模型层从 17.46 降到 17.37 ms/token，整步从 21.34 升到 21.87 ms/token。开关保持可选。[改动与验收](docs/optimization-log/011-metal-gdn-single.md)
 
+### Q8 Metal 全路径实验
+
+`--q8-fast` 把多 SIMD group 的 Q8 GEMV 用到模型层和词表投影，并让同一输入上的独立投影共用一个同步点。沿用已有 Q8 权重。实机性能待测。
+
+[实现与验收](docs/optimization-log/012-metal-q8-fast.md)
+
 ## 优化日志
 
 [按步骤阅读实现、数值验收和性能增量](docs/optimization-log/README.md)。

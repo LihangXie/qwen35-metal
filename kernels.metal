@@ -94,7 +94,7 @@ kernel void matvec_q8_packed(device float* s [[buffer(0)]], device const uchar* 
 }
 
 // Four SIMD groups split the columns of two output rows.
-kernel void lm_head_q8_split(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+kernel void matvec_q8_split(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
                              constant Args& a [[buffer(2)]], uint group [[threadgroup_position_in_grid]],
                              uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float partial[2][4];

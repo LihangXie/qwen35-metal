@@ -135,7 +135,7 @@ struct Model {
     }
 };
 
-enum class Op { Embed, Matvec, Norm, Rope, Copy, Scores, Softmax, Context, Add, SwiGLU, SigmoidGate, Conv, L2, Decay, Delta, Matmul, DeltaBlock, FusedMlp, SplitLmHead, Count };
+enum class Op { Embed, Matvec, Norm, Rope, Copy, Scores, Softmax, Context, Add, SwiGLU, SigmoidGate, Conv, L2, Decay, Delta, Matmul, DeltaBlock, FusedMlp, SplitMatvec, Count };
 using Clock = std::chrono::steady_clock;
 
 static double elapsed_ms(Clock::time_point start) {
@@ -164,7 +164,7 @@ struct DecodeProfile {
     void print(bool metal) const {
         constexpr const char* names[] = {
             "embed", "gemv", "norm", "rope", "copy", "scores", "softmax", "context",
-            "add", "swiglu", "sigmoid_gate", "conv", "l2", "decay", "delta", "gemm", "delta_block", "fused_mlp", "split_lm_head"
+            "add", "swiglu", "sigmoid_gate", "conv", "l2", "decay", "delta", "gemm", "delta_block", "fused_mlp", "split_gemv"
         };
         static_assert(std::size(names) == size_t(Op::Count));
         std::cerr << "PROFILE {\"timing\":\"" << (metal ? "gpu_command_buffer" : "cpu_clock")
@@ -208,6 +208,7 @@ static float silu(float x) { return x / (1.0f + std::exp(-x)); }
 struct Cpu {
     static constexpr bool q8_fused_mlp = false;
     static constexpr bool q8_lm_head_split = false;
+    static constexpr bool q8_fast = false;
     const Model& model;
     std::vector<float> scratch;
     DecodeProfile* profile = nullptr;
@@ -218,7 +219,7 @@ struct Cpu {
     void begin_lm_head() { lm_head = true; }
     void end() {}
 
-    void run(Op op, Args a, U count) {
+    void run(Op op, Args a, U count, bool = true) {
         if (profile) {
             auto start = Clock::now();
             run_op(op, a, count);
@@ -389,7 +390,7 @@ struct Cpu {
                 run_op(Op::Delta, step, count);
             }
             break;
-        case Op::SplitLmHead:
+        case Op::SplitMatvec:
         case Op::FusedMlp:
         case Op::Count:
             throw std::logic_error("invalid operation");
@@ -450,11 +451,11 @@ struct State {
                 b.data()[sin + t * half + j] = std::sin(angle);
             }
         }
-        auto mv = [&](U out, U in, U w, U rows, U cols) {
-            b.run(Op::Matvec, {.out=out, .x=in, .w=w, .n=cols}, rows);
+        auto mv = [&](U out, U in, U w, U rows, U cols, bool finish_group = true) {
+            b.run(Op::Matvec, {.out=out, .x=in, .w=w, .n=cols}, rows, finish_group);
         };
-        auto project = [&](U out, U in, U w, U rows, U cols) {
-            if (count == 1) mv(out, in, w, rows, cols);
+        auto project = [&](U out, U in, U w, U rows, U cols, bool finish_group = true) {
+            if (count == 1) mv(out, in, w, rows, cols, finish_group);
             else b.run(Op::Matmul, {.out=out, .x=in, .w=w, .n=cols, .p=count}, rows);
         };
         auto rms = [&](U out, U in, U w, U rows, U cols) {
@@ -473,12 +474,19 @@ struct State {
             const auto& l = model.layers[i];
             rms(norm, x, l.input, count, c.dim);
             if (c.full(i)) {
-                project(packed_q, norm, l.q, 2 * c.qdim(), c.dim);
+                // The three projections only read norm and write disjoint slices.
+                project(packed_q, norm, l.q, 2 * c.qdim(), c.dim, false);
+                if (b.q8_fast) {
+                    project(k, norm, l.k, c.kvdim(), c.dim, false);
+                    project(v, norm, l.v, c.kvdim(), c.dim);
+                }
                 b.run(Op::Copy, {.out=q, .x=packed_q, .n=c.head, .stride=2 * c.head}, count * c.qdim());
                 b.run(Op::Copy, {.out=attention_gate, .x=packed_q + c.head, .n=c.head,
                                  .stride=2 * c.head}, count * c.qdim());
-                project(k, norm, l.k, c.kvdim(), c.dim);
-                project(v, norm, l.v, c.kvdim(), c.dim);
+                if (!b.q8_fast) {
+                    project(k, norm, l.k, c.kvdim(), c.dim);
+                    project(v, norm, l.v, c.kvdim(), c.dim);
+                }
                 rms(q, q, l.qnorm, count * c.heads, c.head);
                 rms(k, k, l.knorm, count * c.kv_heads, c.head);
                 for (U t = 0; t < count; ++t) {
@@ -505,9 +513,9 @@ struct State {
                 b.run(Op::SigmoidGate, {.out=att, .x=attention_gate}, count * c.qdim());
                 project(delta, att, l.o, c.dim, c.qdim());
             } else {
-                project(mixed, norm, l.mixed, c.mixed(), c.dim);
-                project(z, norm, l.z, c.linear_v(), c.dim);
-                project(beta, norm, l.beta, c.linear_vh, c.dim);
+                project(mixed, norm, l.mixed, c.mixed(), c.dim, false);
+                project(z, norm, l.z, c.linear_v(), c.dim, false);
+                project(beta, norm, l.beta, c.linear_vh, c.dim, false);
                 project(decay, norm, l.decay, c.linear_vh, c.dim);
                 U conv_history = history + linear_index * c.mixed() * c.conv;
                 U state = recurrent + linear_index * c.linear_v() * c.linear_kd;
@@ -547,7 +555,7 @@ struct State {
             if (b.q8_fused_mlp && count == 1) {
                 b.run(Op::FusedMlp, {.out=gate, .x=norm, .w=l.gate, .n=c.dim, .aux=l.up}, c.ff);
             } else {
-                project(gate, norm, l.gate, c.ff, c.dim);
+                project(gate, norm, l.gate, c.ff, c.dim, false);
                 project(up, norm, l.up, c.ff, c.dim);
                 b.run(Op::SwiGLU, {.out=gate, .x=up}, count * c.ff);
             }
@@ -560,7 +568,7 @@ struct State {
                 if (b.profile) b.begin_lm_head();
                 U out = logits + (dump ? t * c.vocab : 0);
                 if (b.q8_lm_head_split)
-                    b.run(Op::SplitLmHead, {.out=out, .x=norm, .w=model.embedding, .n=c.dim}, c.vocab);
+                    b.run(Op::SplitMatvec, {.out=out, .x=norm, .w=model.embedding, .n=c.dim}, c.vocab);
                 else
                     mv(out, norm, model.embedding, c.vocab, c.dim);
             }
@@ -581,6 +589,7 @@ struct Options {
     bool q8_gemv_packed = false;
     bool q8_fused_mlp = false;
     bool q8_lm_head_split = false;
+    bool q8_fast = false;
     U prefill_chunk = 1;
     std::vector<U> prompt;
 };
@@ -671,7 +680,7 @@ int main(int argc, char** argv) try {
     if (argc < 3) {
         std::cerr << "usage: qwen MODEL [--backend cpu|metal|metal-step] [--generate N] "
                      "[--eos ID] [--logits FILE] [--benchmark] [--prefill-chunk N] [--gdn-block] [--gdn-single] "
-                     "[--q8-gemv-packed] [--q8-fused-mlp] [--q8-lm-head-split] [--profile-decode stages|ops] TOKEN...\n";
+                     "[--q8-gemv-packed] [--q8-fused-mlp] [--q8-lm-head-split] [--q8-fast] [--profile-decode stages|ops] TOKEN...\n";
         return 2;
     }
     Options options;
@@ -703,6 +712,10 @@ int main(int argc, char** argv) try {
         }
         if (arg == "--q8-lm-head-split") {
             options.q8_lm_head_split = true;
+            continue;
+        }
+        if (arg == "--q8-fast") {
+            options.q8_fast = true;
             continue;
         }
         if (++i >= argc) throw std::runtime_error("missing value for " + std::string(arg));
@@ -744,6 +757,8 @@ int main(int argc, char** argv) try {
     if (options.q8_lm_head_split &&
         (!model.c.q8 || (options.backend != "metal" && options.backend != "metal-step")))
         throw std::runtime_error("--q8-lm-head-split requires Q8 weights and a Metal backend");
+    if (options.q8_fast && (!model.c.q8 || (options.backend != "metal" && options.backend != "metal-step")))
+        throw std::runtime_error("--q8-fast requires Q8 weights and a Metal backend");
     U chunk = std::min<U>(options.prefill_chunk, static_cast<U>(options.prompt.size()));
     if (options.block_gdn && options.prefill_chunk == 1)
         throw std::runtime_error("--gdn-block requires --prefill-chunk greater than 1");
@@ -758,7 +773,7 @@ int main(int argc, char** argv) try {
 #ifdef QWEN_METAL
     } else if (options.backend == "metal" || options.backend == "metal-step") {
         Metal backend(model, state.size, options.backend == "metal-step",
-                      options.q8_gemv_packed, options.q8_fused_mlp, options.q8_lm_head_split);
+                      options.q8_gemv_packed, options.q8_fused_mlp, options.q8_lm_head_split, options.q8_fast);
         infer(backend, model, state, options, context);
 #endif
     } else {

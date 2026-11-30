@@ -113,10 +113,12 @@ def main():
     parser.add_argument("--q8-gemv-packed", action="store_true")
     parser.add_argument("--q8-fused-mlp", action="store_true")
     parser.add_argument("--q8-lm-head-split", action="store_true")
+    parser.add_argument("--q8-fast", action="store_true")
     args = parser.parse_args()
     q8_flags = [flag for flag, enabled in (("--q8-gemv-packed", args.q8_gemv_packed),
                                          ("--q8-fused-mlp", args.q8_fused_mlp),
-                                         ("--q8-lm-head-split", args.q8_lm_head_split)) if enabled]
+                                         ("--q8-lm-head-split", args.q8_lm_head_split),
+                                         ("--q8-fast", args.q8_fast)) if enabled]
     extra_flags = q8_flags + (["--gdn-single"] if args.gdn_single else [])
     backends = args.backend or (["metal"] if extra_flags else ["cpu"])
     if extra_flags and any(b not in ("metal", "metal-step") for b in backends):

@@ -19,14 +19,16 @@ struct Metal {
     bool q8_gemv_packed;
     bool q8_fused_mlp;
     bool q8_lm_head_split;
+    bool q8_fast;
     DecodeProfile* profile = nullptr;
     bool lm_head = false;
 
     Metal(const Model& model, U size, bool step, bool q8_gemv_packed, bool q8_fused_mlp,
-          bool q8_lm_head_split)
+          bool q8_lm_head_split, bool q8_fast)
         : pool(NS::TransferPtr(NS::AutoreleasePool::alloc()->init())),
           device(NS::TransferPtr(MTL::CreateSystemDefaultDevice())), step(step),
-          q8_gemv_packed(q8_gemv_packed), q8_fused_mlp(q8_fused_mlp), q8_lm_head_split(q8_lm_head_split) {
+          q8_gemv_packed(q8_gemv_packed), q8_fused_mlp(q8_fused_mlp), q8_lm_head_split(q8_lm_head_split),
+          q8_fast(q8_fast) {
         if (!device) throw std::runtime_error("no Metal device available in this process");
         if (!device->hasUnifiedMemory())
             throw std::runtime_error("Metal with unified memory is required");
@@ -55,12 +57,12 @@ struct Metal {
             "rms_norm", "rope", "copy_values", "attention_scores", "softmax",
             "attention_context", "residual_add", "swiglu",
             "sigmoid_gate", "delta_conv", "delta_l2", "delta_decay", "delta_recur", "matmul_bf16", "delta_recur_block",
-            "mlp_gate_up_q8", "lm_head_q8_split"
+            "mlp_gate_up_q8", "matvec_q8_split"
         };
         static_assert(std::size(names) == size_t(Op::Count));
         for (size_t i = 0; i < pipes.size(); ++i) {
             if (i == size_t(Op::FusedMlp) && !q8_fused_mlp) continue;
-            if (i == size_t(Op::SplitLmHead) && !q8_lm_head_split) continue;
+            if (i == size_t(Op::SplitMatvec) && !(q8_lm_head_split || q8_fast)) continue;
             auto function = NS::TransferPtr(library->newFunction(string(names[i])));
             if (!function) throw std::runtime_error(std::string("missing Metal shader ") + names[i]);
             pipes[i] = NS::TransferPtr(device->newComputePipelineState(function.get(), &error));
@@ -68,10 +70,10 @@ struct Metal {
         }
         if (q8_gemv_packed && pipes[size_t(Op::Matvec)]->threadExecutionWidth() != 32)
             throw std::runtime_error("packed Q8 GEMV requires 32 SIMD lanes");
-        if (q8_lm_head_split) {
-            auto* pipeline = pipes[size_t(Op::SplitLmHead)].get();
+        if (q8_lm_head_split || q8_fast) {
+            auto* pipeline = pipes[size_t(Op::SplitMatvec)].get();
             if (pipeline->threadExecutionWidth() != 32 || pipeline->maxTotalThreadsPerThreadgroup() < 128)
-                throw std::runtime_error("split Q8 LM head requires four 32-lane SIMD groups");
+                throw std::runtime_error("split Q8 GEMV requires four 32-lane SIMD groups");
         }
     }
 
@@ -85,7 +87,9 @@ struct Metal {
     void open_command() {
         command = queue->commandBuffer();
         if (!command) throw std::runtime_error("cannot create Metal command buffer");
-        encoder = command->computeCommandEncoder();
+        encoder = q8_fast && !submit_per_op()
+            ? command->computeCommandEncoder(MTL::DispatchTypeConcurrent)
+            : command->computeCommandEncoder();
         if (!encoder) throw std::runtime_error("cannot create Metal compute encoder");
         encoder->setBuffer(scratch.get(), 0, 0);
         encoder->setBuffer(weights.get(), 0, 1);
@@ -122,7 +126,9 @@ struct Metal {
         token_pool = {};
     }
 
-    void run(Op op, Args a, U count) {
+    void run(Op op, Args a, U count, bool finish_group = true) {
+        // Small gate projections use the original geometry rather than a cross-group reduction.
+        if (q8_fast && op == Op::Matvec && count >= 128) op = Op::SplitMatvec;
         if (submit_per_op()) open_command();
         auto* pipeline = pipes[size_t(op)].get();
         a.count = count;
@@ -134,7 +140,7 @@ struct Metal {
             U rows_per_group = op == Op::Matvec && q8_gemv_packed ? 4 * simdgroups : simdgroups;
             encoder->dispatchThreadgroups(MTL::Size((count + rows_per_group - 1) / rows_per_group, 1, 1),
                                           MTL::Size(width * simdgroups, 1, 1));
-        } else if (op == Op::SplitLmHead) {
+        } else if (op == Op::SplitMatvec) {
             encoder->dispatchThreadgroups(MTL::Size((count + 1) / 2, 1, 1), MTL::Size(128, 1, 1));
         } else if (op == Op::Matmul) {
             encoder->dispatchThreadgroups(MTL::Size((count + 15) / 16, (a.p + 7) / 8, 1),
@@ -148,6 +154,6 @@ struct Metal {
             encoder->dispatchThreads(MTL::Size(count, 1, 1), MTL::Size(width, 1, 1));
         }
         if (submit_per_op()) submit(op);
-        else encoder->memoryBarrier(MTL::BarrierScopeBuffers);
+        else if (!q8_fast || finish_group) encoder->memoryBarrier(MTL::BarrierScopeBuffers);
     }
 };

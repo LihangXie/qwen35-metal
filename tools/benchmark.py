@@ -47,7 +47,7 @@ def load_requests(dataset, checkpoint, question_ids=IDS):
 
 
 def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode,
-                q8_gemv_packed=False, q8_fused_mlp=False, q8_lm_head_split=False, gdn_single=False):
+                q8_gemv_packed=False, q8_fused_mlp=False, q8_lm_head_split=False, gdn_single=False, q8_fast=False):
     cmd = [str(binary.resolve()), str(model), "--backend", backend, "--benchmark",
            "--prefill-chunk", str(chunk), "--generate", str(OUTPUT_TOKENS), *map(str, ids)]
     if block_gdn:
@@ -62,6 +62,8 @@ def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode,
         cmd.append("--q8-fused-mlp")
     if q8_lm_head_split:
         cmd.append("--q8-lm-head-split")
+    if q8_fast:
+        cmd.append("--q8-fast")
     start = time.perf_counter()
     result = subprocess.run(cmd, capture_output=True, text=True)
     process_ms = (time.perf_counter() - start) * 1000
@@ -153,6 +155,7 @@ def main():
     parser.add_argument("--q8-gemv-packed", action="store_true")
     parser.add_argument("--q8-fused-mlp", action="store_true")
     parser.add_argument("--q8-lm-head-split", action="store_true")
+    parser.add_argument("--q8-fast", action="store_true")
     args = parser.parse_args()
     if args.gdn_block and args.prefill_chunk == 1:
         parser.error("--gdn-block requires --prefill-chunk greater than 1")
@@ -160,7 +163,7 @@ def main():
         parser.error("--gdn-single requires a Metal backend")
     if args.repeat < 1:
         parser.error("--repeat must be positive")
-    q8_feature = args.q8_gemv_packed or args.q8_fused_mlp or args.q8_lm_head_split
+    q8_feature = args.q8_gemv_packed or args.q8_fused_mlp or args.q8_lm_head_split or args.q8_fast
     if q8_feature and (args.backend == "cpu" or args.prefill_chunk > 1):
         parser.error("Q8 Metal kernel options require a Metal backend and tokenwise prefill")
     models = args.model or [Path("weights/qwen35-q8.bin")]
@@ -179,7 +182,7 @@ def main():
             for question_id, category, ids in requests:
                 row = run_request(args.binary, model, args.backend, ids, args.prefill_chunk,
                                   args.gdn_block, args.profile_decode, args.q8_gemv_packed,
-                                  args.q8_fused_mlp, args.q8_lm_head_split, args.gdn_single)
+                                  args.q8_fused_mlp, args.q8_lm_head_split, args.gdn_single, args.q8_fast)
                 row.update(question_id=question_id, category=category, trial=trial + 1)
                 rows.append(row)
                 print(f"{model.stem} {len(rows)}/{len(requests) * args.repeat}: "
@@ -194,7 +197,7 @@ def main():
                   profile_decode=args.profile_decode, q8_gemv_packed=args.q8_gemv_packed,
                   q8_fused_mlp=args.q8_fused_mlp, q8_lm_head_split=args.q8_lm_head_split,
                   backend=args.backend, prefill_chunk=args.prefill_chunk, gdn_block=args.gdn_block,
-                  gdn_single=args.gdn_single, repeat=args.repeat, platform=platform.platform(), groups=groups)
+                  gdn_single=args.gdn_single, q8_fast=args.q8_fast, repeat=args.repeat, platform=platform.platform(), groups=groups)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     print(args.output)
