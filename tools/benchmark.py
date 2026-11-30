@@ -48,7 +48,8 @@ def load_requests(dataset, checkpoint, question_ids=IDS):
 
 def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode,
                 q8_gemv_packed=False, q8_fused_mlp=False, q8_lm_head_split=False, gdn_single=False, q8_fast=False,
-                decode_batch=1, bf16_gemv=False, runtime_stats=False, gpu_top_k=0, seed=0):
+                decode_batch=1, bf16_gemv=False, runtime_stats=False, gpu_top_k=0, seed=0,
+                fuse_decode=False):
     cmd = [str(binary.resolve()), str(model), "--backend", backend, "--benchmark",
            "--prefill-chunk", str(chunk), "--generate", str(OUTPUT_TOKENS), *map(str, ids)]
     if bf16_gemv:
@@ -59,6 +60,8 @@ def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode,
         cmd += ["--decode-batch", str(decode_batch)]
     if gpu_top_k:
         cmd += ["--gpu-top-k", str(gpu_top_k), "--seed", str(seed)]
+    if fuse_decode:
+        cmd.append("--fuse-decode")
     if block_gdn:
         cmd.append("--gdn-block")
     if gdn_single:
@@ -189,6 +192,7 @@ def main():
     parser.add_argument("--decode-batch", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--gpu-top-k", type=int, choices=range(1, 33), default=0)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--fuse-decode", action="store_true")
     parser.add_argument("--bf16-gemv", action="store_true")
     parser.add_argument("--runtime-stats", action="store_true")
     args = parser.parse_args()
@@ -198,6 +202,8 @@ def main():
         parser.error("--decode-batch greater than 1 requires metal without per-token profiling")
     if args.gpu_top_k and (args.backend != "metal" or args.profile_decode):
         parser.error("--gpu-top-k requires metal without per-token profiling")
+    if args.fuse_decode and (not args.model or args.backend == "cpu" or args.prefill_chunk > 1):
+        parser.error("--fuse-decode requires an explicit planar Q8 model and a Metal backend")
     if not 0 <= args.seed <= 0xffffffff:
         parser.error("--seed must be a 32-bit unsigned integer")
     if args.gdn_block and args.prefill_chunk == 1:
@@ -232,7 +238,8 @@ def main():
                 row = run_request(args.binary, model, args.backend, ids, args.prefill_chunk,
                                   args.gdn_block, args.profile_decode, args.q8_gemv_packed,
                                   args.q8_fused_mlp, args.q8_lm_head_split, args.gdn_single, args.q8_fast,
-                                  args.decode_batch, args.bf16_gemv, args.runtime_stats, args.gpu_top_k, args.seed)
+                                  args.decode_batch, args.bf16_gemv, args.runtime_stats, args.gpu_top_k,
+                                  args.seed, args.fuse_decode)
                 row.update(question_id=question_id, category=category, trial=trial + 1)
                 rows.append(row)
                 print(f"{model.stem} {len(rows)}/{len(requests) * args.repeat}: "
@@ -249,7 +256,7 @@ def main():
                   backend=args.backend, prefill_chunk=args.prefill_chunk, gdn_block=args.gdn_block,
                   gdn_single=args.gdn_single, q8_fast=args.q8_fast,
                   decode_batch=args.decode_batch, bf16_gemv=args.bf16_gemv, runtime_stats=args.runtime_stats,
-                  gpu_top_k=args.gpu_top_k, seed=args.seed,
+                  gpu_top_k=args.gpu_top_k, seed=args.seed, fuse_decode=args.fuse_decode,
                   repeat=args.repeat, platform=platform.platform(), groups=groups)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")

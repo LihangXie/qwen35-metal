@@ -20,6 +20,7 @@ struct Metal {
     bool q8_fused_mlp;
     bool q8_lm_head_split;
     bool q8_fast;
+    bool fuse_decode;
     bool planar_q8;
     bool bf16_gemv;
     bool int4;
@@ -38,11 +39,11 @@ struct Metal {
     MTL::Timestamp cpu_before = 0, gpu_before = 0, cpu_after = 0, gpu_after = 0;
 
     Metal(const Model& model, U size, bool step, bool q8_gemv_packed, bool q8_fused_mlp,
-          bool q8_lm_head_split, bool q8_fast, bool argmax, bool bf16_gemv, bool topk = false)
+          bool q8_lm_head_split, bool q8_fast, bool argmax, bool bf16_gemv, bool topk = false, bool fuse_decode = false)
         : pool(NS::TransferPtr(NS::AutoreleasePool::alloc()->init())),
           device(NS::TransferPtr(MTL::CreateSystemDefaultDevice())), step(step),
           q8_gemv_packed(q8_gemv_packed), q8_fused_mlp(q8_fused_mlp), q8_lm_head_split(q8_lm_head_split),
-          q8_fast(q8_fast), planar_q8(model.c.planar_q8()), bf16_gemv(bf16_gemv), int4(model.c.int4()),
+          q8_fast(q8_fast), fuse_decode(fuse_decode), planar_q8(model.c.planar_q8()), bf16_gemv(bf16_gemv), int4(model.c.int4()),
           tied_weight(model.embedding), tied_bits(int4 ? model.c.group64_bits(true) : 0) {
         if (!device) throw std::runtime_error("no Metal device available in this process");
         if (!device->hasUnifiedMemory())
@@ -74,13 +75,15 @@ struct Metal {
             "attention_context", "residual_add", "swiglu",
             "sigmoid_gate", "delta_conv", "delta_l2", "delta_decay", "delta_recur", "matmul_bf16", "delta_recur_block",
             "mlp_gate_up_q8", "matvec_q8_split", "matvec_q8_planar_simd", "argmax_tiles", "argmax_finish",
-            "matvec_bf16_simd", "topk_tiles", "topk_finish"
+            "matvec_bf16_simd", "topk_tiles", "topk_finish",
+            "residual_norm", "attention_prep", "attention_step", "delta_conv_norm", "delta_recur_gates"
         };
         static_assert(std::size(names) == size_t(Op::Count));
         for (size_t i = 0; i < pipes.size(); ++i) {
             bool argmax_pipe = i == size_t(Op::ArgmaxTiles) || i == size_t(Op::ArgmaxFinish);
             bool topk_pipe = i == size_t(Op::TopKTiles) || i == size_t(Op::TopKFinish);
             if ((argmax_pipe && !argmax) || (topk_pipe && !topk)) continue;
+            if (i >= size_t(Op::ResidualNorm) && !fuse_decode) continue;
             if (i == size_t(Op::Bf16SimdMatvec) && !bf16_gemv) continue;
             if (i == size_t(Op::FusedMlp) && !q8_fused_mlp) continue;
             if (i == size_t(Op::PlanarSimdMatvec) && !planar_q8) continue;
@@ -96,6 +99,11 @@ struct Metal {
                 if (pipes[i]->threadExecutionWidth() != 32 || pipes[i]->maxTotalThreadsPerThreadgroup() < 128)
                     throw std::runtime_error("GPU sampling requires four 32-lane SIMD groups");
             }
+            if (i == size_t(Op::AttentionStep) &&
+                (pipes[i]->threadExecutionWidth() != 32 || pipes[i]->maxTotalThreadsPerThreadgroup() < 128))
+                throw std::runtime_error("fused attention requires four 32-lane SIMD groups");
+            if (i == size_t(Op::DeltaGates) && pipes[i]->threadExecutionWidth() != 32)
+                throw std::runtime_error("fused GDN gates require 32-lane SIMD groups");
         }
         if (int4 && (pipes[size_t(Op::Matvec)]->threadExecutionWidth() != 32 ||
                      pipes[size_t(Op::Matvec)]->maxTotalThreadsPerThreadgroup() < 64))
@@ -269,9 +277,10 @@ struct Metal {
             return Pass::BodyGemv;
         if (!profile->detailed_budget()) return Pass::Other;
         switch (op) {
-            case Op::Conv: case Op::Decay: case Op::Delta: case Op::DeltaBlock:
+            case Op::Conv: case Op::Decay: case Op::Delta: case Op::DeltaBlock: case Op::ConvNorm: case Op::DeltaGates:
                 return Pass::Gdn;
             case Op::Copy: case Op::Scores: case Op::Softmax: case Op::Context: case Op::SigmoidGate:
+            case Op::AttentionPrep: case Op::AttentionStep:
                 return Pass::Attention;
             default:
                 return Pass::Misc;
@@ -303,10 +312,10 @@ struct Metal {
         encoder->setComputePipelineState(pipeline);
         encoder->setBytes(&a, sizeof(a), 2);
         NS::UInteger width = pipeline->threadExecutionWidth();
-        if (op == Op::Norm) {
+        if (op == Op::Norm || op == Op::ResidualNorm || op == Op::AttentionPrep || op == Op::ConvNorm) {
             encoder->dispatchThreadgroups(MTL::Size(count, 1, 1), MTL::Size(width, 1, 1));
         } else if (op == Op::ArgmaxTiles || op == Op::ArgmaxFinish ||
-                   op == Op::TopKTiles || op == Op::TopKFinish) {
+                   op == Op::TopKTiles || op == Op::TopKFinish || op == Op::AttentionStep) {
             encoder->dispatchThreadgroups(MTL::Size(count, 1, 1), MTL::Size(128, 1, 1));
         } else if (op == Op::PlanarSimdMatvec || op == Op::Bf16SimdMatvec || (op == Op::Matvec && int4)) {
             encoder->dispatchThreadgroups(MTL::Size((count + 7) / 8, 1, 1), MTL::Size(64, 1, 1));

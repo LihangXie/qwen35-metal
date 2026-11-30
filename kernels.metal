@@ -518,6 +518,94 @@ kernel void rms_norm(device float* s [[buffer(0)]], device const uchar* w [[buff
     }
 }
 
+kernel void residual_norm(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                          constant Args& a [[buffer(2)]], uint lane [[thread_index_in_simdgroup]],
+                          uint width [[threads_per_simdgroup]]) {
+    device packed_float4* residual = reinterpret_cast<device packed_float4*>(s + a.x);
+    device const packed_float4* delta = reinterpret_cast<device const packed_float4*>(s + a.y);
+    device packed_float4* norm = reinterpret_cast<device packed_float4*>(s + a.out);
+    device const float4* weights = reinterpret_cast<device const float4*>(w + a.w);
+    float sum = 0.0f;
+    for (uint i = lane; i < a.n / 4; i += width) {
+        float4 value = float4(residual[i]) + float4(delta[i]);
+        residual[i] = packed_float4(value);
+        sum += dot(value, value);
+    }
+    float scale = 1.0f / sqrt(simd_sum(sum) / float(a.n) + a.eps);
+    for (uint i = lane; i < a.n / 4; i += width)
+        norm[i] = packed_float4((float4(residual[i]) * scale) * (weights[i] + 1.0f));
+}
+
+kernel void attention_prep(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                           constant Args& a [[buffer(2)]], uint head [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]], uint width [[threads_per_simdgroup]]) {
+    bool query = head < a.p;
+    uint kv_head = query ? 0 : head - a.p;
+    uint row = query ? head * 2 * a.n : kv_head * a.n;
+    device const float* input = s + (query ? a.x : a.scratch2) + row;
+    device float* output = s + (query ? a.out + head * a.n : a.y + row);
+    device const uchar* weights = w + (query ? a.w : a.aux);
+    float sum = 0.0f;
+    for (uint i = lane; i < a.n; i += width) sum += input[i] * input[i];
+    float scale = 1.0f / sqrt(simd_sum(sum) / float(a.n) + a.eps);
+    uint half_dim = a.stride / 2;
+    for (uint i = lane; i < a.n; i += width) {
+        float value = (input[i] * scale) * (unpack_fp32(weights, i) + 1.0f);
+        if (i < a.stride) {
+            uint j = i % half_dim;
+            bool second = i >= half_dim;
+            uint partner = second ? j : j + half_dim;
+            float other = (input[partner] * scale) * (unpack_fp32(weights, partner) + 1.0f);
+            float t = s[a.scratch0 + j], c = s[a.tokens + j];
+            value = second ? value * c + other * t : value * c - other * t;
+        }
+        output[i] = value;
+        if (!query) s[a.scratch1 + row + i] = s[a.scratch2 + a.groups * a.n + row + i];
+    }
+}
+
+kernel void attention_step(device float* s [[buffer(0)]], constant Args& a [[buffer(2)]],
+                           uint head [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scores[512];
+    threadgroup float max_parts[4], sum_parts[4];
+    uint kv = (head / a.groups) * a.n;
+    device const float* q = s + a.x + head * a.n;
+    for (uint pos = simd; pos < a.p; pos += 4) {
+        device const float* key = s + a.y + pos * a.stride + kv;
+        float dot_product = 0.0f;
+        for (uint i = lane; i < a.n; i += 32) dot_product += q[i] * key[i];
+        float score = simd_sum(dot_product) / sqrt(float(a.n));
+        if (lane == 0) scores[pos] = score;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float maximum = -INFINITY;
+    for (uint pos = tid; pos < a.p; pos += 128) maximum = max(maximum, scores[pos]);
+    maximum = simd_max(maximum);
+    if (lane == 0) max_parts[simd] = maximum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    maximum = max(max(max_parts[0], max_parts[1]), max(max_parts[2], max_parts[3]));
+    float sum = 0.0f;
+    for (uint pos = tid; pos < a.p; pos += 128) {
+        float probability = exp(scores[pos] - maximum);
+        scores[pos] = probability;
+        sum += probability;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) sum_parts[simd] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = (sum_parts[0] + sum_parts[1]) + (sum_parts[2] + sum_parts[3]);
+    for (uint pos = tid; pos < a.p; pos += 128) scores[pos] /= sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < a.n; i += 128) {
+        float context = 0.0f;
+        for (uint pos = 0; pos < a.p; ++pos)
+            context += scores[pos] * s[a.scratch0 + pos * a.stride + kv + i];
+        float gate = s[a.scratch1 + (2 * head + 1) * a.n + i];
+        s[a.out + head * a.n + i] = context / (1.0f + exp(-gate));
+    }
+}
+
 kernel void rope(device float* s [[buffer(0)]], constant Args& a [[buffer(2)]],
                  uint i [[thread_position_in_grid]]) {
     uint half_dim = a.n / 2, j = i % half_dim;
@@ -581,14 +669,37 @@ kernel void sigmoid_gate(device float* s [[buffer(0)]], constant Args& a [[buffe
     s[a.out + i] /= 1.0f + exp(-s[a.x + i]);
 }
 
+inline float conv_channel(device float* history, device const uchar* weights, uint width, float input) {
+    for (uint j = 1; j < width; ++j) history[j - 1] = history[j];
+    history[width - 1] = input;
+    float sum = 0.0f;
+    for (uint j = 0; j < width; ++j) sum += history[j] * unpack_fp32(weights, j);
+    return gated_silu(sum);
+}
+
 kernel void delta_conv(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
                        constant Args& a [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-    device float* history = s + a.y + i * a.n;
-    for (uint j = 1; j < a.n; ++j) history[j - 1] = history[j];
-    history[a.n - 1] = s[a.out + i];
+    s[a.out + i] = conv_channel(s + a.y + i * a.n, w + a.w + 4 * i * a.n, a.n, s[a.out + i]);
+}
+
+kernel void delta_conv_norm(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                            constant Args& a [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]], uint width [[threads_per_simdgroup]]) {
+    bool normalize = row < a.groups;
+    uint row_width = normalize ? a.p : a.stride;
+    uint first = normalize ? row * a.p : a.groups * a.p + (row - a.groups) * a.stride;
     float sum = 0.0f;
-    for (uint j = 0; j < a.n; ++j) sum += history[j] * unpack_fp32(w + a.w, i * a.n + j);
-    s[a.out + i] = gated_silu(sum);
+    for (uint i = lane; i < row_width; i += width) {
+        uint channel = first + i;
+        float value = conv_channel(s + a.y + channel * a.n, w + a.w + 4 * channel * a.n,
+                                   a.n, s[a.out + channel]);
+        s[a.out + channel] = value;
+        sum += value * value;
+    }
+    if (normalize) {
+        float scale = 1.0f / sqrt(simd_sum(sum) + a.eps);
+        for (uint i = lane; i < row_width; i += width) s[a.out + first + i] *= scale;
+    }
 }
 
 kernel void delta_l2(device float* s [[buffer(0)]], constant Args& a [[buffer(2)]],
@@ -608,25 +719,43 @@ kernel void delta_decay(device float* s [[buffer(0)]], device const uchar* w [[b
     s[a.out + offset + a.p] = 1.0f / (1.0f + exp(-s[a.y + i]));
 }
 
-kernel void delta_recur(device float* s [[buffer(0)]], constant Args& a [[buffer(2)]],
-                        uint i [[thread_position_in_grid]]) {
+inline void recur_channel(device float* s, constant Args& a, uint i, float decay, float beta) {
     uint head = i / a.p;
     device const float* q = s + a.x + (head / a.groups) * a.n;
     device const float* k = q + a.stride;
     device float* state = s + a.aux + head * a.n * a.p + i % a.p;
-    float decay = s[a.y + head], estimate = 0.0f;
+    float estimate = 0.0f;
     for (uint j = 0; j < a.n; ++j) {
         state[j * a.p] *= decay;
         estimate += state[j * a.p] * k[j];
     }
     float value = s[a.x + 2 * a.stride + i];
-    float correction = (value - estimate) * s[a.y + head + a.count / a.p];
+    float correction = (value - estimate) * beta;
     float scale = 1.0f / sqrt(float(a.n)), result = 0.0f;
     for (uint j = 0; j < a.n; ++j) {
         state[j * a.p] += k[j] * correction;
         result += state[j * a.p] * (q[j] * scale);
     }
     s[a.out + i] = result;
+}
+
+kernel void delta_recur(device float* s [[buffer(0)]], constant Args& a [[buffer(2)]],
+                        uint i [[thread_position_in_grid]]) {
+    uint head = i / a.p;
+    recur_channel(s, a, i, s[a.y + head], s[a.y + head + a.count / a.p]);
+}
+
+kernel void delta_recur_gates(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                              constant Args& a [[buffer(2)]], uint i [[thread_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    uint head = i / a.p;
+    float decay = 0.0f, beta = 0.0f;
+    if (lane == 0) {
+        float z = s[a.y + head] + unpack_fp32(w + a.w, head);
+        decay = exp(-exp(unpack_fp32(w + a.scratch1, head)) * softplus_fp32(z));
+        beta = 1.0f / (1.0f + exp(-s[a.scratch0 + head]));
+    }
+    recur_channel(s, a, i, simd_broadcast_first(decay), simd_broadcast_first(beta));
 }
 
 // Four columns per SIMD group. Each column is split across eight lanes.

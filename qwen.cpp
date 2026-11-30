@@ -171,7 +171,8 @@ struct Model {
     }
 };
 
-enum class Op { Embed, Matvec, Norm, Rope, Copy, Scores, Softmax, Context, Add, SwiGLU, SigmoidGate, Conv, L2, Decay, Delta, Matmul, DeltaBlock, FusedMlp, SplitMatvec, PlanarSimdMatvec, ArgmaxTiles, ArgmaxFinish, Bf16SimdMatvec, TopKTiles, TopKFinish, Count };
+enum class Op { Embed, Matvec, Norm, Rope, Copy, Scores, Softmax, Context, Add, SwiGLU, SigmoidGate, Conv, L2, Decay, Delta, Matmul, DeltaBlock, FusedMlp, SplitMatvec, PlanarSimdMatvec, ArgmaxTiles, ArgmaxFinish, Bf16SimdMatvec, TopKTiles, TopKFinish,
+                ResidualNorm, AttentionPrep, AttentionStep, ConvNorm, DeltaGates, Count };
 
 static bool is_budget_profile(std::string_view mode) {
     return mode == "budget" || mode == "budget-detail" || mode == "budget-kernels";
@@ -224,7 +225,8 @@ struct DecodeProfile {
     void print(bool metal) const {
         constexpr const char* names[] = {
             "embed", "gemv", "norm", "rope", "copy", "scores", "softmax", "context",
-            "add", "swiglu", "sigmoid_gate", "conv", "l2", "decay", "delta", "gemm", "delta_block", "fused_mlp", "split_gemv", "planar_simd_gemv", "argmax_tiles", "argmax_finish", "bf16_simd_gemv", "topk_tiles", "topk_finish"
+            "add", "swiglu", "sigmoid_gate", "conv", "l2", "decay", "delta", "gemm", "delta_block", "fused_mlp", "split_gemv", "planar_simd_gemv", "argmax_tiles", "argmax_finish", "bf16_simd_gemv", "topk_tiles", "topk_finish",
+            "residual_norm", "attention_prep", "attention_step", "delta_conv_norm", "delta_recur_gates"
         };
         static_assert(std::size(names) == size_t(Op::Count));
         const char* timing = budget ? "gpu_compute_pass_counters" : metal ? "gpu_command_buffer" : "cpu_clock";
@@ -295,6 +297,7 @@ struct Cpu {
     static constexpr bool q8_fused_mlp = false;
     static constexpr bool q8_lm_head_split = false;
     static constexpr bool q8_fast = false;
+    static constexpr bool fuse_decode = false;
     RuntimeStats* stats = nullptr;
     const Model& model;
     std::vector<float> scratch;
@@ -489,6 +492,11 @@ struct Cpu {
         case Op::ArgmaxTiles:
         case Op::TopKTiles:
         case Op::TopKFinish:
+        case Op::ResidualNorm:
+        case Op::AttentionPrep:
+        case Op::AttentionStep:
+        case Op::ConvNorm:
+        case Op::DeltaGates:
         case Op::PlanarSimdMatvec:
         case Op::SplitMatvec:
         case Op::FusedMlp:
@@ -587,6 +595,7 @@ struct State {
         const auto& c = model.c;
         U count = static_cast<U>(tokens.size()), half = c.rotary / 2;
         bool joined = model.joined_q8 && b.q8_fast && count == 1;
+        bool fused = b.fuse_decode && count == 1;
         auto mv = [&](U out, U in, U w, U rows, U cols, bool finish_group = true, bool whole_plane = false) {
             U scales = model.joined_q8 && !whole_plane ? model.scale_offset(w) : 0;
             b.run(Op::Matvec, {.out=out, .x=in, .w=w, .n=cols, .scale_offset=scales}, rows, finish_group);
@@ -597,6 +606,9 @@ struct State {
         };
         auto rms = [&](U out, U in, U w, U rows, U cols) {
             b.run(Op::Norm, {.out=out, .x=in, .w=w, .n=cols, .p=1, .eps=c.eps}, rows);
+        };
+        auto residual_norm = [&](U w) {
+            b.run(Op::ResidualNorm, {.out=norm, .x=x, .y=delta, .w=w, .n=c.dim, .eps=c.eps}, 1);
         };
         auto rope = [&](U out, U heads, U t) {
             U offset = (rope_slot + t) * half;
@@ -610,7 +622,8 @@ struct State {
         U full_index = 0, linear_index = 0;
         for (U i = 0; i < c.layers; ++i) {
             const auto& l = model.layers[i];
-            rms(norm, x, l.input, count, c.dim);
+            if (fused && i) residual_norm(l.input);
+            else rms(norm, x, l.input, count, c.dim);
             if (c.full(i)) {
                 // The three projections only read norm and write disjoint slices.
                 if (joined) {
@@ -620,33 +633,43 @@ struct State {
                     project(k, norm, l.k, c.kvdim(), c.dim, false);
                     project(v, norm, l.v, c.kvdim(), c.dim);
                 }
-                b.run(Op::Copy, {.out=q, .x=packed_q, .n=c.head, .stride=2 * c.head}, count * c.qdim());
-                b.run(Op::Copy, {.out=attention_gate, .x=packed_q + c.head, .n=c.head,
-                                 .stride=2 * c.head}, count * c.qdim());
-                rms(q, q, l.qnorm, count * c.heads, c.head);
-                rms(k, k, l.knorm, count * c.kv_heads, c.head);
-                for (U t = 0; t < count; ++t) {
-                    rope(q + t * c.qdim(), c.heads, t);
-                    rope(k + t * c.kvdim(), c.kv_heads, t);
-                }
-
                 U key = keys + full_index * context * c.kvdim();
                 U value = values + full_index * context * c.kvdim();
                 ++full_index;
-                b.run(Op::Copy, {.out=key + pos * c.kvdim(), .x=k}, count * c.kvdim());
-                b.run(Op::Copy, {.out=value + pos * c.kvdim(), .x=v}, count * c.kvdim());
                 U groups = c.heads / c.kv_heads;
-                for (U t = 0; t < count; ++t) {
-                    // K/V for the entire block are present, so cap each query at its own position.
-                    U causal = pos + t + 1;
-                    b.run(Op::Scores, {.out=scores, .x=q + t * c.qdim(), .y=key,
-                                       .n=c.head, .p=causal, .groups=groups, .stride=c.kvdim()},
-                          c.heads * causal);
-                    b.run(Op::Softmax, {.out=scores, .n=causal}, c.heads);
-                    b.run(Op::Context, {.out=att + t * c.qdim(), .x=scores, .y=value,
-                                        .n=c.head, .p=causal, .groups=groups, .stride=c.kvdim()}, c.qdim());
+                if (fused && pos < 512) {
+                    U rope_offset = rope_slot * half, cache_row = pos * c.kvdim();
+                    b.run(Op::AttentionPrep, {.out=q, .x=packed_q, .y=key + cache_row, .w=l.qnorm, .n=c.head,
+                                              .p=c.heads, .groups=c.kv_heads, .stride=c.rotary, .aux=l.knorm,
+                                              .tokens=cos + rope_offset, .eps=c.eps, .scratch0=sin + rope_offset,
+                                              .scratch1=value + cache_row, .scratch2=k}, c.heads + c.kv_heads);
+                    b.run(Op::AttentionStep, {.out=att, .x=q, .y=key, .n=c.head, .p=pos + 1, .groups=groups,
+                                              .stride=c.kvdim(), .scratch0=value, .scratch1=packed_q}, c.heads);
+                } else {
+                    b.run(Op::Copy, {.out=q, .x=packed_q, .n=c.head, .stride=2 * c.head}, count * c.qdim());
+                    b.run(Op::Copy, {.out=attention_gate, .x=packed_q + c.head, .n=c.head,
+                                     .stride=2 * c.head}, count * c.qdim());
+                    rms(q, q, l.qnorm, count * c.heads, c.head);
+                    rms(k, k, l.knorm, count * c.kv_heads, c.head);
+                    for (U t = 0; t < count; ++t) {
+                        rope(q + t * c.qdim(), c.heads, t);
+                        rope(k + t * c.kvdim(), c.kv_heads, t);
+                    }
+
+                    b.run(Op::Copy, {.out=key + pos * c.kvdim(), .x=k}, count * c.kvdim());
+                    b.run(Op::Copy, {.out=value + pos * c.kvdim(), .x=v}, count * c.kvdim());
+                    for (U t = 0; t < count; ++t) {
+                        // K/V for the entire block are present, so cap each query at its own position.
+                        U causal = pos + t + 1;
+                        b.run(Op::Scores, {.out=scores, .x=q + t * c.qdim(), .y=key,
+                                           .n=c.head, .p=causal, .groups=groups, .stride=c.kvdim()},
+                              c.heads * causal);
+                        b.run(Op::Softmax, {.out=scores, .n=causal}, c.heads);
+                        b.run(Op::Context, {.out=att + t * c.qdim(), .x=scores, .y=value,
+                                            .n=c.head, .p=causal, .groups=groups, .stride=c.kvdim()}, c.qdim());
+                    }
+                    b.run(Op::SigmoidGate, {.out=att, .x=attention_gate}, count * c.qdim());
                 }
-                b.run(Op::SigmoidGate, {.out=att, .x=attention_gate}, count * c.qdim());
                 project(delta, att, l.o, c.dim, c.qdim());
             } else {
                 if (joined) {
@@ -659,7 +682,14 @@ struct State {
                 }
                 U conv_history = history + linear_index * c.mixed() * c.conv;
                 U state = recurrent + linear_index * c.linear_v() * c.linear_kd;
-                if (block_gdn && count > 1) {
+                if (fused && c.linear_vd % 32 == 0 && !single_gdn) {
+                    b.run(Op::ConvNorm, {.out=mixed, .y=conv_history, .w=l.conv, .n=c.conv, .p=c.linear_kd,
+                                         .groups=2 * c.linear_kh, .stride=c.linear_vd, .eps=1e-6f},
+                          2 * c.linear_kh + c.linear_vh);
+                    b.run(Op::DeltaGates, {.out=att, .x=mixed, .y=decay, .w=l.dt, .n=c.linear_kd,
+                                           .p=c.linear_vd, .groups=c.linear_vh / c.linear_kh, .stride=c.linear_k(),
+                                           .aux=state, .scratch0=beta, .scratch1=l.log_a}, c.linear_v());
+                } else if (block_gdn && count > 1) {
                     for (U t = 0; t < count; ++t)
                         b.run(Op::Conv, {.out=mixed + t * c.mixed(), .y=conv_history,
                                          .w=l.conv, .n=c.conv}, c.mixed());
@@ -690,8 +720,11 @@ struct State {
                                  .groups=1, .eps=c.eps}, count * c.linear_vh);
                 project(delta, att, l.o, c.dim, c.linear_v());
             }
-            b.run(Op::Add, {.out=x, .x=delta}, count * c.dim);
-            rms(norm, x, l.post, count, c.dim);
+            if (fused) residual_norm(l.post);
+            else {
+                b.run(Op::Add, {.out=x, .x=delta}, count * c.dim);
+                rms(norm, x, l.post, count, c.dim);
+            }
             if (b.q8_fused_mlp && count == 1) {
                 b.run(Op::FusedMlp, {.out=gate, .x=norm, .w=l.gate, .n=c.dim, .aux=l.up}, c.ff);
             } else {
@@ -703,11 +736,13 @@ struct State {
                 b.run(Op::SwiGLU, {.out=gate, .x=up}, count * c.ff);
             }
             project(delta, gate, l.down, c.dim, c.ff);
-            b.run(Op::Add, {.out=x, .x=delta}, count * c.dim);
+            if (!fused || (i + 1 == c.layers && !output))
+                b.run(Op::Add, {.out=x, .x=delta}, count * c.dim);
         }
         if (output) {
             for (U t = dump ? 0 : count - 1; t < count; ++t) {
-                rms(norm, x + t * c.dim, model.norm, 1, c.dim);
+                if (fused) residual_norm(model.norm);
+                else rms(norm, x + t * c.dim, model.norm, 1, c.dim);
                 if (b.profile) b.begin_lm_head();
                 U out = logits + (dump ? t * c.vocab : 0);
                 if (b.q8_lm_head_split)
@@ -744,6 +779,7 @@ struct Options {
     bool q8_fused_mlp = false;
     bool q8_lm_head_split = false;
     bool q8_fast = false;
+    bool fuse_decode = false;
     U prefill_chunk = 1;
     U decode_batch = 1;
     U gpu_top_k = 0, seed = 0;
@@ -918,7 +954,8 @@ int main(int argc, char** argv) try {
                      "[--eos ID] [--logits FILE] [--benchmark] [--prefill-chunk N] [--gdn-block] [--gdn-single] "
                      "[--gemv-bench head|gate|down] [--gemv-repeat N] "
                      "[--q8-gemv-packed] [--q8-fused-mlp] [--q8-lm-head-split] [--q8-fast] [--bf16-gemv] [--decode-batch N] [--runtime-stats] "
-                     "[--gpu-top-k N] [--seed N] [--profile-decode stages|ops|budget|budget-detail|budget-kernels] TOKEN...\n";
+                     "[--fuse-decode] [--gpu-top-k N] [--seed N] "
+                     "[--profile-decode stages|ops|budget|budget-detail|budget-kernels] TOKEN...\n";
         return 2;
     }
     Options options;
@@ -962,6 +999,10 @@ int main(int argc, char** argv) try {
         }
         if (arg == "--q8-fast") {
             options.q8_fast = true;
+            continue;
+        }
+        if (arg == "--fuse-decode") {
+            options.fuse_decode = true;
             continue;
         }
         if (++i >= argc) throw std::runtime_error("missing value for " + std::string(arg));
@@ -1030,6 +1071,9 @@ int main(int argc, char** argv) try {
     if (options.q8_fast && (!model.c.quantized() || model.c.int4() ||
         (options.backend != "metal" && options.backend != "metal-step")))
         throw std::runtime_error("--q8-fast requires Q8 weights and a Metal backend");
+    if (options.fuse_decode && (!model.c.planar_q8() ||
+        (options.backend != "metal" && options.backend != "metal-step")))
+        throw std::runtime_error("--fuse-decode requires planar Q8 weights and a Metal backend");
     U chunk = std::min<U>(options.prefill_chunk, static_cast<U>(options.prompt.size()));
     if (options.block_gdn && options.prefill_chunk == 1)
         throw std::runtime_error("--gdn-block requires --prefill-chunk greater than 1");
@@ -1060,7 +1104,7 @@ int main(int argc, char** argv) try {
         bool argmax = options.gpu_top_k == 1 || (options.gpu_top_k == 0 && options.decode_batch > 1);
         Metal backend(model, state.size, options.backend == "metal-step",
                       options.q8_gemv_packed, options.q8_fused_mlp, options.q8_lm_head_split, options.q8_fast,
-                      argmax, options.bf16_gemv, options.gpu_top_k > 1);
+                      argmax, options.bf16_gemv, options.gpu_top_k > 1, options.fuse_decode);
         if (is_budget_profile(options.profile_decode)) backend.init_budget();
         infer(backend, model, state, options, context);
 #endif

@@ -180,6 +180,7 @@ def main():
     parser.add_argument("--q8-fast", action="store_true")
     parser.add_argument("--decode-batch", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--gpu-sampling", action="store_true", help="verify GPU greedy and seeded Top-K sampling")
+    parser.add_argument("--fuse-decode", action="store_true", help="verify fused planar Q8 kernels")
     parser.add_argument("--bf16-gemv", action="store_true")
     args = parser.parse_args()
     if args.q8_planar_joined:
@@ -197,6 +198,10 @@ def main():
     extra_flags = q8_flags.copy()
     if args.q8_fast:
         extra_flags.append("--q8-fast")
+    if args.fuse_decode:
+        if not args.q8_planar:
+            parser.error("--fuse-decode requires planar Q8")
+        extra_flags.append("--fuse-decode")
     if args.bf16_gemv:
         extra_flags.append("--bf16-gemv")
     if args.gdn_single:
