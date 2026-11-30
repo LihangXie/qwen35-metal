@@ -18,3 +18,4 @@
 | [011](011-metal-gdn-single.md) | Metal Gated DeltaNet 单 token 并行递推 |
 | [012](012-metal-q8-fast.md) | Metal Q8 模型层 GEMV 与投影并发 |
 | [013](013-metal-q8-planar.md) | Q8 连续权重布局与 Metal 向量化读取 |
+| [014](014-metal-mlx-q8-gemv.md) | MLX 式 Q8 多行 SIMD GEMV |

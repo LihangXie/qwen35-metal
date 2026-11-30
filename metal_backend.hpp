@@ -59,11 +59,12 @@ struct Metal {
             "rms_norm", "rope", "copy_values", "attention_scores", "softmax",
             "attention_context", "residual_add", "swiglu",
             "sigmoid_gate", "delta_conv", "delta_l2", "delta_decay", "delta_recur", "matmul_bf16", "delta_recur_block",
-            "mlp_gate_up_q8", "matvec_q8_split"
+            "mlp_gate_up_q8", "matvec_q8_split", "matvec_q8_planar_simd"
         };
         static_assert(std::size(names) == size_t(Op::Count));
         for (size_t i = 0; i < pipes.size(); ++i) {
             if (i == size_t(Op::FusedMlp) && !q8_fused_mlp) continue;
+            if (i == size_t(Op::PlanarSimdMatvec) && !planar_q8) continue;
             if (i == size_t(Op::SplitMatvec) && !(q8_lm_head_split || (q8_fast && !planar_q8))) continue;
             auto function = NS::TransferPtr(library->newFunction(string(names[i])));
             if (!function) throw std::runtime_error(std::string("missing Metal shader ") + names[i]);
@@ -76,6 +77,11 @@ struct Metal {
             auto* pipeline = pipes[size_t(planar_q8 ? Op::Matvec : Op::SplitMatvec)].get();
             if (pipeline->threadExecutionWidth() != 32 || pipeline->maxTotalThreadsPerThreadgroup() < 128)
                 throw std::runtime_error("split Q8 GEMV requires four 32-lane SIMD groups");
+        }
+        if (planar_q8) {
+            auto* pipeline = pipes[size_t(Op::PlanarSimdMatvec)].get();
+            if (pipeline->threadExecutionWidth() != 32 || pipeline->maxTotalThreadsPerThreadgroup() < 64)
+                throw std::runtime_error("planar SIMD Q8 GEMV requires two 32-lane SIMD groups");
         }
     }
 
@@ -130,14 +136,19 @@ struct Metal {
 
     void run(Op op, Args a, U count, bool finish_group = true) {
         // Small gate projections use the original geometry rather than a cross-group reduction.
-        if (q8_fast && !planar_q8 && op == Op::Matvec && count >= 128) op = Op::SplitMatvec;
+        if (op == Op::Matvec) {
+            if (planar_q8 && a.n % 256 == 0 && count >= 128) op = Op::PlanarSimdMatvec;
+            else if (q8_fast && !planar_q8 && count >= 128) op = Op::SplitMatvec;
+        }
         if (submit_per_op()) open_command();
         auto* pipeline = pipes[size_t(op)].get();
         a.count = count;
         encoder->setComputePipelineState(pipeline);
         encoder->setBytes(&a, sizeof(a), 2);
         NS::UInteger width = pipeline->threadExecutionWidth();
-        if (op == Op::SplitMatvec || (op == Op::Matvec && planar_q8)) {
+        if (op == Op::PlanarSimdMatvec) {
+            encoder->dispatchThreadgroups(MTL::Size((count + 7) / 8, 1, 1), MTL::Size(64, 1, 1));
+        } else if (op == Op::SplitMatvec || (op == Op::Matvec && planar_q8)) {
             encoder->dispatchThreadgroups(MTL::Size((count + 1) / 2, 1, 1), MTL::Size(128, 1, 1));
         } else if (op == Op::Matvec || op == Op::FusedMlp) {
             constexpr U simdgroups = 4;

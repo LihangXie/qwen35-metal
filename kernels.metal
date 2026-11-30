@@ -137,6 +137,10 @@ kernel void matvec_q8_split(device float* s [[buffer(0)]], device const uchar* w
     }
 }
 
+inline float planar_q8_dot8(uint2 packed, float4 x0, float4 x1) {
+    return dot(float4(as_type<char4>(packed.x)), x0) + dot(float4(as_type<char4>(packed.y)), x1);
+}
+
 // The packed bytes form a contiguous plane, with a separate plane of block scales.
 kernel void matvec_q8_planar(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
                              constant Args& a [[buffer(2)]], uint group [[threadgroup_position_in_grid]],
@@ -155,10 +159,8 @@ kernel void matvec_q8_planar(device float* s [[buffer(0)]], device const uchar* 
         float4 x0 = float4(input[2 * vector]);
         float4 x1 = float4(input[2 * vector + 1]);
         uint2 w0 = first[vector], w1 = second[vector];
-        float dot0 = dot(float4(as_type<char4>(w0.x)), x0) + dot(float4(as_type<char4>(w0.y)), x1);
-        float dot1 = dot(float4(as_type<char4>(w1.x)), x0) + dot(float4(as_type<char4>(w1.y)), x1);
-        sum0 += dot0 * scales[row * blocks_per_row + block];
-        sum1 += dot1 * scales[next_row * blocks_per_row + block];
+        sum0 += planar_q8_dot8(w0, x0, x1) * scales[row * blocks_per_row + block];
+        sum1 += planar_q8_dot8(w1, x0, x1) * scales[next_row * blocks_per_row + block];
     }
     sum0 = simd_sum(sum0);
     sum1 = simd_sum(sum1);
@@ -169,6 +171,44 @@ kernel void matvec_q8_planar(device float* s [[buffer(0)]], device const uchar* 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd == 0 && lane < 2 && row + lane < a.count) {
         s[a.out + row + lane] = partial[lane][0] + partial[lane][1] + partial[lane][2] + partial[lane][3];
+    }
+}
+
+// Four rows per SIMD group, adapted from MLX qmv_fast's thread mapping.
+kernel void matvec_q8_planar_simd(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                                  constant Args& a [[buffer(2)]], uint group [[threadgroup_position_in_grid]],
+                                  uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint first_row = group * 8 + simd * 4;
+    if (first_row >= a.count) return;
+
+    device const uchar* matrix = w + a.w;
+    device const float* scales = reinterpret_cast<device const float*>(matrix + a.count * a.n);
+    device const packed_float4* input = reinterpret_cast<device const packed_float4*>(s + a.x);
+    uint vectors_per_row = a.n / 8, blocks_per_row = a.n / 32;
+    uint rows = min(4u, a.count - first_row);
+    device const uint2* weights[4];
+    device const float* row_scales[4];
+    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        uint row = first_row + min(i, rows - 1);
+        weights[i] = reinterpret_cast<device const uint2*>(matrix + row * a.n);
+        row_scales[i] = scales + row * blocks_per_row;
+    }
+
+    // The host selects this kernel only for inputs divisible by 256.
+    for (uint v = lane; v < vectors_per_row; v += 32) {
+        float4 x0 = float4(input[2 * v]), x1 = float4(input[2 * v + 1]);
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i)
+            sum[i] += planar_q8_dot8(weights[i][v], x0, x1) * row_scales[i][v / 4];
+    }
+
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        float value = simd_sum(sum[i]);
+        if (lane == 0 && i < rows) s[a.out + first_row + i] = value;
     }
 }
 

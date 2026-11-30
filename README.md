@@ -123,6 +123,10 @@ Metal Q8 可用 `--q8-fused-mlp` 将 gate 投影、up 投影和 SwiGLU 合为一
 
 `tools/pack.py --q8-planar` 将每个矩阵的 INT8 权重和 FP32 block scale 分开存放。运行时按文件格式选择向量化读取，支持 CPU 和 Metal。原 Q8 模型加载方式不变。[布局与验证](docs/optimization-log/013-metal-q8-planar.md)
 
+### MLX 式 Q8 GEMV
+
+连续 Q8 权重的大矩阵路径使用 MLX `qmv_fast` 的线程分工。每个 SIMD group 负责四行点积，每个 threadgroup 共处理八行。实机生成速度待测。[源码依据与验证](docs/optimization-log/014-metal-mlx-q8-gemv.md)
+
 ## 优化日志
 
 [按步骤阅读实现、数值验收和性能增量](docs/optimization-log/README.md)。
