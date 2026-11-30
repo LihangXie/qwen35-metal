@@ -99,7 +99,7 @@ def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode,
         if profile["steps"] != len(gaps) or profile["mode"] != profile_mode:
             raise ValueError("decode profile does not match generated token count or requested mode")
         values["decode_profile"] = profile
-    return dict(values, input_tokens=len(ids), output_tokens=len(tokens),
+    return dict(values, input_tokens=len(ids), output_tokens=len(tokens), generated_ids=tokens,
                 ttft_ms=marks[0], itl_ms=gaps, tpot_ms=statistics.mean(gaps), e2e_ms=marks[-1],
                 decode_tok_s=1000 * len(gaps) / sum(gaps), process_ms=process_ms)
 
@@ -201,7 +201,7 @@ def main():
     elif not args.model and not q8_feature:
         models.insert(0, Path("weights/qwen35-bf16.bin"))
     if args.prefill_chunk > 1 and not args.model:
-        parser.error("select BF16 weights explicitly with --model for chunked prefill")
+        parser.error("select BF16 or INT4 weights explicitly with --model for chunked prefill")
     if args.profile_decode and args.backend == "metal-step":
         parser.error("decode profiling uses cpu or metal")
     question_ids = tuple(dict.fromkeys(args.question_id)) if args.question_id else IDS

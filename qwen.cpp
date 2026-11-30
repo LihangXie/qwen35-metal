@@ -50,7 +50,7 @@ struct Mapping {
     Mapping& operator=(const Mapping&) = delete;
 };
 
-enum class WeightFormat : U { BF16, Q8, Q8Planar };
+enum class WeightFormat : U { BF16, Q8, Q8Planar, Int4Head4, Int4Head6, Int4Head8 };
 
 struct Config {
     U dim, ff, layers, heads, kv_heads, head, vocab, context;
@@ -59,6 +59,12 @@ struct Config {
     float eps, theta;
     bool quantized() const { return weight_format != WeightFormat::BF16; }
     bool planar_q8() const { return weight_format == WeightFormat::Q8Planar; }
+    bool int4() const { return weight_format >= WeightFormat::Int4Head4; }
+    U group64_bits(bool tied) const { return tied ? 4 + 2 * (U(weight_format) - U(WeightFormat::Int4Head4)) : 4; }
+    uint64_t matrix_bytes(uint64_t elements, bool tied) const {
+        if (int4()) return elements / 64 * (8 * group64_bits(tied) + 4);
+        return quantized() ? elements / 32 * 36 : elements * 2;
+    }
     bool full(U layer) const { return (full_mask >> layer) & 1; }
     U linear_k() const { return linear_kh * linear_kd; }
     U linear_v() const { return linear_vh * linear_vd; }
@@ -90,24 +96,25 @@ struct Model {
             !c.linear_kh || !c.linear_vh || c.linear_vh > 32 || c.linear_vh % c.linear_kh ||
             !c.linear_kd || c.linear_kd > 256 || !c.linear_vd || c.linear_vd > 256 ||
             !c.conv || c.conv > 32 || !c.vocab || c.vocab > 300000 || !c.context ||
-            c.context > 262144 || c.weight_format > WeightFormat::Q8Planar || !std::isfinite(c.eps) ||
+            c.context > 262144 || c.weight_format > WeightFormat::Int4Head8 || !std::isfinite(c.eps) ||
             !std::isfinite(c.theta) || c.eps <= 0 || c.theta <= 0)
             throw std::runtime_error("invalid model configuration");
 
         size_t offset = 96;
-        auto tensor = [&](U rows, U cols, bool matrix = true, U element_size = 2) -> U {
+        auto tensor = [&](U rows, U cols, bool matrix = true, U element_size = 2, bool tied = false) -> U {
             offset = (offset + 15) & ~size_t(15);
             size_t start = offset;
             if (matrix && c.quantized()) {
-                if (cols % 32) throw std::runtime_error("Q8 requires columns divisible by 32");
-                offset += size_t(rows) * (cols / 32) * 36;
+                if (cols % (c.int4() ? 64 : 32))
+                    throw std::runtime_error("matrix width must be divisible by the quantization group size");
+                offset += c.matrix_bytes(uint64_t(rows) * cols, tied);
             } else {
                 offset += size_t(rows) * cols * element_size;
             }
             if (offset > file.size) throw std::runtime_error("truncated model");
             return static_cast<U>(start);
         };
-        embedding = tensor(c.vocab, c.dim);
+        embedding = tensor(c.vocab, c.dim, true, 2, true);
         for (U i = 0; i < c.layers; ++i) {
             Layer l{};
             l.input = tensor(1, c.dim, false, 4);
@@ -220,6 +227,18 @@ static float fp32(const uint8_t* weights, size_t index) {
     return value;
 }
 
+static float group64_weight(const uint8_t* w, size_t i, size_t elements, U bits) {
+    int value;
+    if (bits == 8) {
+        value = std::bit_cast<int8_t>(w[i]);
+    } else {
+        U code = (w[i / 2] >> (4 * (i % 2))) & 15;
+        if (bits == 6) code |= ((w[elements / 2 + i / 4] >> (2 * (i % 4))) & 3) << 4;
+        value = int(code) - (1 << (bits - 1));
+    }
+    return fp32(w + elements / 8 * bits, i / 64) * float(value);
+}
+
 static float silu(float x) { return x / (1.0f + std::exp(-x)); }
 
 struct Cpu {
@@ -254,10 +273,11 @@ struct Cpu {
         const auto* w = model.file.data + a.w;
         auto weight = [&](size_t i) {
             if (!model.c.quantized()) return bf16(w, i);
-            if (model.c.planar_q8()) {
-                size_t rows = op == Op::Embed ? a.aux : count;
+            size_t rows = op == Op::Embed ? a.aux : count;
+            if (model.c.int4())
+                return group64_weight(w, i, rows * a.n, model.c.group64_bits(a.w == model.embedding));
+            if (model.c.planar_q8())
                 return fp32(w + rows * a.n, i / 32) * std::bit_cast<int8_t>(w[i]);
-            }
             const auto* block = w + 36 * (i / 32);
             float scale;
             std::memcpy(&scale, block, 4);
@@ -278,7 +298,7 @@ struct Cpu {
             for (U row = 0; row < count; ++row) {
                 std::array<float, max_prefill_chunk> sums{};
                 for (U i = 0; i < a.n; ++i) {
-                    float value = bf16(w, size_t(row) * a.n + i);
+                    float value = weight(size_t(row) * a.n + i);
                     for (U t = 0; t < a.p; ++t) sums[t] += x[t * a.n + i] * value;
                 }
                 for (U t = 0; t < a.p; ++t) out[t * count + row] = sums[t];
@@ -795,7 +815,7 @@ static void benchmark_gemv(const Model& model, const Options& options) {
     if (stats.gpu_timed_buffers != stats.command_buffers || stats.gpu_ms <= 0)
         throw std::runtime_error("GEMV benchmark requires valid Metal GPU timestamps");
     uint64_t elements = uint64_t(rows) * cols;
-    uint64_t bytes = c.quantized() ? elements / 32 * 36 : elements * 2;
+    uint64_t bytes = c.matrix_bytes(elements, options.gemv_bench == "head");
     double ms = stats.gpu_ms / options.gemv_repeat;
     double checksum = 0;
     for (U i = 0; i < rows; ++i) checksum += backend.data()[cols + i];
@@ -903,8 +923,8 @@ int main(int argc, char** argv) try {
     U context = static_cast<U>(options.prompt.size() + options.generate);
     if (!options.prefill_chunk || options.prefill_chunk > max_prefill_chunk)
         throw std::runtime_error("prefill chunk must be between 1 and 32");
-    if (options.prefill_chunk > 1 && model.c.quantized())
-        throw std::runtime_error("chunked prefill requires BF16 weights");
+    if (options.prefill_chunk > 1 && model.c.quantized() && !model.c.int4())
+        throw std::runtime_error("chunked prefill currently supports BF16 and INT4 model files");
     if (options.q8_gemv_packed &&
         (model.c.weight_format != WeightFormat::Q8 || (options.backend != "metal" && options.backend != "metal-step")))
         throw std::runtime_error("--q8-gemv-packed requires interleaved Q8 weights and a Metal backend");
@@ -914,7 +934,8 @@ int main(int argc, char** argv) try {
     if (options.q8_lm_head_split &&
         (model.c.weight_format != WeightFormat::Q8 || (options.backend != "metal" && options.backend != "metal-step")))
         throw std::runtime_error("--q8-lm-head-split requires interleaved Q8 weights and a Metal backend");
-    if (options.q8_fast && (!model.c.quantized() || (options.backend != "metal" && options.backend != "metal-step")))
+    if (options.q8_fast && (!model.c.quantized() || model.c.int4() ||
+        (options.backend != "metal" && options.backend != "metal-step")))
         throw std::runtime_error("--q8-fast requires Q8 weights and a Metal backend");
     U chunk = std::min<U>(options.prefill_chunk, static_cast<U>(options.prompt.size()));
     if (options.block_gdn && options.prefill_chunk == 1)

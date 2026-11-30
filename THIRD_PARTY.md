@@ -8,6 +8,8 @@
 | Apple metal-cpp | C++ 调用 Metal 与 Foundation 的构建依赖。 | [发行包与许可](https://developer.apple.com/metal/cpp/) |
 | Qwen3.5-0.8B | 官方 checkpoint 用于运行与 reference 对拍。 | [模型卡和许可证](https://huggingface.co/Qwen/Qwen3.5-0.8B) |
 
+P0-2 的 64 权重分组和 scale 分离参考 MLX 量化思想。项目使用自己的对称量化和独立 Q6 高位平面，文件与 MLX/GGUF 不互通。[MLX 量化接口](https://ml-explore.github.io/mlx/build/html/python/_autosummary/mlx.core.quantized_matmul.html)
+
 MLX Steel、EdgeRunner、mlx-lm 的 GDN 与推测解码实现是后续调研对象。对可移植的源码按文件记录固定 revision、上游路径、许可和修改范围，直接移植时在分发物里保留该来源要求的许可与版权声明。MetalRT 的已发布二进制不作为源码移植来源。
 
 [MetalRT 发布说明](https://github.com/RunanywhereAI/metalrt-binaries)

@@ -5,7 +5,7 @@
 | 阶段 | 实现状态 | 验收 |
 |---|---|---|
 | P0-1 Decode GEMV | 已有原版、向量化和 planar Q8。本增量新增 BF16 多行 SIMD 路径、真实矩阵微基准和命令统计。 | GEMV ≥90 GB/s，Q8 90～105 tok/s，BF16 62～66 tok/s。实测 BF16 36.48、Q8 50.44 tok/s；head 超过 90 GB/s，整体仍低于目标。 |
-| P0-2 INT4 | 待实施。Group 64，矩阵与 tied head 精度配置以及 kernel 内解包。 | 约 450 MB，155～185 tok/s，固定测试集质量评估，记录相对 BF16 的困惑度差值。 |
+| P0-2 INT4 | Group 64 CPU/Metal 路径已接通，主体 Q4，tied head 可选 Q4/Q6/Q8。 | 约 450 MB，155～185 tok/s，固定测试集质量评估，记录相对 BF16 的困惑度差值。 |
 | P0-3 Prefill | 当前有 BF16 GEMM 和块内顺序递推。SIMD 矩阵 GEMM、量化 prefill 和 WY 并行递推待实施。 | 355-token TTFT 180～260 ms，prefill 1400～2000 tok/s，核对 cache 和 GDN 状态。 |
 | P1-1 GDN | 已有无融合原版和并行单步实验。状态布局、环形卷积和融合待实施。 | 用单项 GPU 耗时与端到端加速验收。 |
 | P1-2 融合 | 已有 gate/up/SwiGLU 实验，未观察到明显端到端提升。 | 主要融合组合待实现，dispatch 目标 <110/token。 |
@@ -19,6 +19,10 @@
 
 Q8 的 planar SIMD 分工沿用上一阶段已实测的选择。微基准支持直接量化 GEMV 与 FP32 scale，词表矩阵仍与 embedding 权重共享。
 
-CPU 和 Metal 宿主程序构建通过，BF16、原 Q8、planar Q8 的 CPU fixture 数值回归通过。CPU 模拟验证了 BF16 多行映射与尾行，覆盖 128～3584 列，最大点积绝对误差为 3.06e-5。34-token 实际模型 CPU 冒烟跑分成功导出新 prefill 指标。当前运行环境的 Metal device 创建失败，P0-1 实机验收待完成。硬件性能、GPU 数值及计数器数据暂缺。
+CPU 和 Metal 宿主程序构建通过，BF16、原 Q8、planar Q8 的 CPU fixture 数值回归通过。CPU 模拟验证了 BF16 多行映射与尾行，覆盖 128～3584 列，最大点积绝对误差为 3.06e-5。34-token 实际模型 CPU 冒烟跑分成功导出新 prefill 指标。用户的 Metal 实机结果已归档。GPU span、dispatch 和同步数据已记录，Instruments 硬件计数器数据暂缺。
 
 [历史优化记录](docs/optimization-log/README.md) · [测试口径](BENCHMARK.md)
+
+## 本次 P0-2
+
+离线 packer 和 CPU reference 支持 group64。Metal 的多行 SIMD GEMV 与现有 tiled GEMM 在 kernel 内解包、应用 scale 并累加。完整模型的全 Q4 文件为 424,934,752 字节。固定 11-token CPU 对拍的 logits 最大误差为 1.18e-4，贪心 top-1 为 11/11（相对于同格式反量化参考）。相对 BF16 的该样例 top-1 为 6/11，需用固定评测集测量质量。GPU 数值、速度和质量挑战目标均待验。

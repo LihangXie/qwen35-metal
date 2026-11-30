@@ -36,6 +36,24 @@ inline uint embed_token(device const float* s, constant Args& a) {
     return a.groups ? uint(s[a.y]) : a.p;
 }
 
+inline float unpack_group64(device const uchar* w, uint index, uint elements, uint bits) {
+    int value;
+    if (bits == 8) {
+        value = int(reinterpret_cast<device const char*>(w)[index]);
+    } else {
+        uint code = (w[index / 2] >> ((index % 2) * 4)) & 15;
+        if (bits == 6) code |= ((w[elements / 2 + index / 4] >> ((index % 4) * 2)) & 3) << 4;
+        value = int(code) - (1 << (bits - 1));
+    }
+    return float(value) * unpack_fp32(w + elements / 8 * bits, index / 64);
+}
+
+kernel void embed_group64(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                           constant Args& a [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    uint index = embed_token(s, a) * a.n + i;
+    s[a.out + i] = unpack_group64(w + a.w, index, a.aux * a.n, a.tokens);
+}
+
 kernel void embed_bf16(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
                        constant Args& a [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     s[a.out + i] = unpack_bf16(w + a.w, embed_token(s, a) * a.n + i);
@@ -299,6 +317,54 @@ kernel void matvec_q8_planar_simd(device float* s [[buffer(0)]], device const uc
     }
 }
 
+inline float4 unpack_nibbles(uint packed, uint4 shifts, ushort high, uint4 high_shifts, uint bits) {
+    uint4 code = (uint4(packed) >> shifts) & 15;
+    if (bits == 6) code |= ((uint4(high) >> high_shifts) & 3) << 4;
+    return float4(code) - float(1 << (bits - 1));
+}
+
+kernel void matvec_group64(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                           constant Args& a [[buffer(2)]], uint group [[threadgroup_position_in_grid]],
+                           uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint first_row = group * 8 + simd * 4;
+    if (first_row >= a.count) return;
+    uint rows = min(4u, a.count - first_row), elements = a.count * a.n;
+    uint bits = a.tokens, vectors_per_row = a.n / 8;
+    device const uchar* matrix = w + a.w;
+    device const uint* low = reinterpret_cast<device const uint*>(matrix);
+    device const ushort* high = reinterpret_cast<device const ushort*>(matrix + elements / 2);
+    device const uint2* bytes = reinterpret_cast<device const uint2*>(matrix);
+    device const float* scales = reinterpret_cast<device const float*>(matrix + elements / 8 * bits);
+    device const packed_float4* input = reinterpret_cast<device const packed_float4*>(s + a.x);
+    uint offsets[4];
+    float sums[4] = {};
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i)
+        offsets[i] = (first_row + min(i, rows - 1)) * vectors_per_row;
+    for (uint v = lane; v < vectors_per_row; v += 32) {
+        float4 x0 = float4(input[2 * v]), x1 = float4(input[2 * v + 1]);
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            uint k = offsets[i] + v;
+            float value;
+            if (bits == 8) {
+                value = planar_q8_dot8(bytes[k], x0, x1);
+            } else {
+                uint packed = low[k];
+                ushort hi = bits == 6 ? high[k] : 0;
+                value = dot(unpack_nibbles(packed, uint4(0, 4, 8, 12), hi, uint4(0, 2, 4, 6), bits), x0)
+                      + dot(unpack_nibbles(packed, uint4(16, 20, 24, 28), hi, uint4(8, 10, 12, 14), bits), x1);
+            }
+            sums[i] += value * scales[k / 8];
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        float value = simd_sum(sums[i]);
+        if (lane == 0 && i < rows) s[a.out + first_row + i] = value;
+    }
+}
+
 // One SIMD group computes both projections for one SwiGLU channel.
 kernel void mlp_gate_up_q8(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
                            constant Args& a [[buffer(2)]], uint group [[threadgroup_position_in_grid]],
@@ -331,7 +397,8 @@ kernel void matmul_bf16(device float* s [[buffer(0)]], device const uchar* w [[b
         for (uint i = local_token; i < 16; i += 8) {
             uint weight_row = group.x * 16 + i;
             weights[i][local_row] = weight_row < a.count && col < a.n
-                ? unpack_bf16(w + a.w, weight_row * a.n + col) : 0.0f;
+                ? (a.tokens ? unpack_group64(w + a.w, weight_row * a.n + col, a.count * a.n, a.tokens)
+                            : unpack_bf16(w + a.w, weight_row * a.n + col)) : 0.0f;
         }
         inputs[local_token][local_row] = token < a.p && col < a.n
             ? s[a.x + token * a.n + col] : 0.0f;

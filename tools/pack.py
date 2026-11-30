@@ -76,6 +76,45 @@ def quantize(out, raw, start, length, planar):
             out.write(blocks.tobytes())
 
 
+def int4_weight_format(head_bits):
+    return {4: 3, 6: 4, 8: 5}[head_bits]
+
+
+def group64_bits(weight_format, name):
+    return 4 + 2 * (weight_format - 3) if name.endswith(".embed_tokens.weight") else 4
+
+
+def quantize_group64(out, raw, start, length, bits):
+    import numpy as np
+
+    base, elements = out.tell(), length // 2
+    levels = (1 << (bits - 1)) - 1
+    chunk = 1 << 21
+    for offset in range(0, length, chunk):
+        size = min(chunk, length - offset)
+        words = np.frombuffer(raw, dtype="<u2", count=size // 2, offset=start + offset)
+        values = (words.astype("<u4") << 16).view("<f4").reshape(-1, 64)
+        scale = np.max(np.abs(values), axis=1) / np.float32(levels)
+        divisor = np.where(scale == 0, np.float32(1), scale)
+        signed = np.clip(np.rint(values / divisor[:, None]), -levels, levels).astype("i1").ravel()
+        first = offset // 2
+        if bits == 8:
+            out.seek(base + first)
+            out.write(signed.tobytes())
+        else:
+            code = (signed.astype("i2") + levels + 1).astype("u1")
+            pairs = (code[::2] & 15) | ((code[1::2] & 15) << 4)
+            out.seek(base + first // 2)
+            out.write(pairs.tobytes())
+            if bits == 6:
+                high = code >> 4
+                packed = high[::4] | (high[1::4] << 2) | (high[2::4] << 4) | (high[3::4] << 6)
+                out.seek(base + elements // 2 + first // 4)
+                out.write(packed.tobytes())
+        out.seek(base + elements // 8 * bits + first // 16)
+        out.write(scale.astype("<f4", copy=False).tobytes())
+
+
 def pack(directory, output, weight_format):
     config = json.loads((directory / "config.json").read_text())
     c = text_config(config)
@@ -158,6 +197,10 @@ def pack(directory, output, weight_format):
                             count = min(65536, elements - i)
                             bits = struct.unpack_from(f"<{count}H", raw, base + start + 2 * i)
                             out.write(struct.pack(f"<{count}I", *(b << 16 for b in bits)))
+                    elif weight_format >= 3 and len(shape) == 2:
+                        if shape[1] % 64:
+                            raise ValueError("INT4 models require columns divisible by 64")
+                        quantize_group64(out, raw, base + start, end - start, group64_bits(weight_format, name))
                     elif weight_format and len(shape) == 2:
                         if shape[1] % 32:
                             raise ValueError("Q8 requires columns divisible by 32")
@@ -178,5 +221,10 @@ if __name__ == "__main__":
     precision = parser.add_mutually_exclusive_group()
     precision.add_argument("--q8", action="store_true")
     precision.add_argument("--q8-planar", action="store_true")
+    precision.add_argument("--int4", action="store_true")
+    parser.add_argument("--head-bits", type=int, choices=(4, 6, 8), default=4)
     args = parser.parse_args()
-    pack(args.checkpoint, args.output, 2 if args.q8_planar else int(args.q8))
+    if not args.int4 and args.head_bits != 4:
+        parser.error("--head-bits requires --int4")
+    weight_format = int4_weight_format(args.head_bits) if args.int4 else 2 if args.q8_planar else int(args.q8)
+    pack(args.checkpoint, args.output, weight_format)

@@ -14,7 +14,7 @@ Python 的 Transformers 和 NumPy 仅用于离线验证与打包，生产 CLI �
 
 ## Prefill 与 decode
 
-BF16 prefill 可按块执行 GEMM，在多 token 时选择已有 DeltaNet 分块 kernel。该 kernel 的块内递推仍按 token 顺序前进。现有 Q8 prefill 按 token 执行。无需输出时省去 LM head，最后一个输入 token 用于生成首个输出。
+BF16 prefill 可按块执行 GEMM，在多 token 时选择已有 DeltaNet 分块 kernel。该 kernel 的块内递推仍按 token 顺序前进。现有 Q8 prefill 按 token 执行。INT4 支持 tiled GEMM，在 kernel 内解包矩阵 tile。无需输出时省去 LM head，最后一个输入 token 用于生成首个输出。
 
 Decode 用单 token GEMV 和递推状态。planar Q8 对大矩阵按形状选择多行 SIMD kernel，小矩阵使用回退。P0-1 新增 `--bf16-gemv`，让对齐的大尺寸 BF16 GEMV 复用四行激活并在 SIMD 内规约。批量 decode 可把多步 greedy 生成编到同一命令缓冲，最后成批返回。
 

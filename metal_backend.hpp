@@ -22,6 +22,8 @@ struct Metal {
     bool q8_fast;
     bool planar_q8;
     bool bf16_gemv;
+    bool int4;
+    U tied_weight, tied_bits;
     RuntimeStats* stats = nullptr;
     Clock::time_point encoding_start{};
     DecodeProfile* profile = nullptr;
@@ -32,7 +34,8 @@ struct Metal {
         : pool(NS::TransferPtr(NS::AutoreleasePool::alloc()->init())),
           device(NS::TransferPtr(MTL::CreateSystemDefaultDevice())), step(step),
           q8_gemv_packed(q8_gemv_packed), q8_fused_mlp(q8_fused_mlp), q8_lm_head_split(q8_lm_head_split),
-          q8_fast(q8_fast), planar_q8(model.c.planar_q8()), bf16_gemv(bf16_gemv) {
+          q8_fast(q8_fast), planar_q8(model.c.planar_q8()), bf16_gemv(bf16_gemv), int4(model.c.int4()),
+          tied_weight(model.embedding), tied_bits(int4 ? model.c.group64_bits(true) : 0) {
         if (!device) throw std::runtime_error("no Metal device available in this process");
         if (!device->hasUnifiedMemory())
             throw std::runtime_error("Metal with unified memory is required");
@@ -56,8 +59,8 @@ struct Metal {
         auto library = NS::TransferPtr(device->newLibrary(string(metal_source), options.get(), &error));
         if (!library) fail("Metal shader compilation failed", error);
         const char* names[] = {
-            planar_q8 ? "embed_q8_planar" : model.c.quantized() ? "embed_q8" : "embed_bf16",
-            planar_q8 ? "matvec_q8_planar" : q8_gemv_packed ? "matvec_q8_packed"
+            int4 ? "embed_group64" : planar_q8 ? "embed_q8_planar" : model.c.quantized() ? "embed_q8" : "embed_bf16",
+            int4 ? "matvec_group64" : planar_q8 ? "matvec_q8_planar" : q8_gemv_packed ? "matvec_q8_packed"
                       : model.c.quantized() ? "matvec_q8" : "matvec_bf16",
             "rms_norm", "rope", "copy_values", "attention_scores", "softmax",
             "attention_context", "residual_add", "swiglu",
@@ -84,6 +87,9 @@ struct Metal {
                     throw std::runtime_error("GPU argmax requires four 32-lane SIMD groups");
             }
         }
+        if (int4 && (pipes[size_t(Op::Matvec)]->threadExecutionWidth() != 32 ||
+                     pipes[size_t(Op::Matvec)]->maxTotalThreadsPerThreadgroup() < 64))
+            throw std::runtime_error("INT4 GEMV requires two 32-lane SIMD groups");
         if (q8_gemv_packed && pipes[size_t(Op::Matvec)]->threadExecutionWidth() != 32)
             throw std::runtime_error("packed Q8 GEMV requires 32 SIMD lanes");
         if (planar_q8 || q8_lm_head_split || q8_fast) {
@@ -174,13 +180,15 @@ struct Metal {
         if (submit_per_op()) open_command();
         auto* pipeline = pipes[size_t(op)].get();
         a.count = count;
+        if (int4 && (op == Op::Embed || op == Op::Matvec || op == Op::Matmul))
+            a.tokens = a.w == tied_weight ? tied_bits : 4;
         if (stats) ++stats->dispatches;
         encoder->setComputePipelineState(pipeline);
         encoder->setBytes(&a, sizeof(a), 2);
         NS::UInteger width = pipeline->threadExecutionWidth();
         if (op == Op::ArgmaxTiles || op == Op::ArgmaxFinish) {
             encoder->dispatchThreadgroups(MTL::Size(count, 1, 1), MTL::Size(128, 1, 1));
-        } else if (op == Op::PlanarSimdMatvec || op == Op::Bf16SimdMatvec) {
+        } else if (op == Op::PlanarSimdMatvec || op == Op::Bf16SimdMatvec || (op == Op::Matvec && int4)) {
             encoder->dispatchThreadgroups(MTL::Size((count + 7) / 8, 1, 1), MTL::Size(64, 1, 1));
         } else if (op == Op::SplitMatvec || (op == Op::Matvec && planar_q8)) {
             encoder->dispatchThreadgroups(MTL::Size((count + 1) / 2, 1, 1), MTL::Size(128, 1, 1));

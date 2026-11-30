@@ -12,13 +12,13 @@ import numpy as np
 import torch
 from transformers import Qwen3_5TextConfig, Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration
 
-from pack import pack, tensor_layout
+from pack import group64_bits, int4_weight_format, pack, tensor_layout
 
 
-def fixture(path):
+def fixture(path, int4=False):
     torch.manual_seed(304)
     c = Qwen3_5TextConfig(
-        hidden_size=64, intermediate_size=96, num_hidden_layers=4,
+        hidden_size=64, intermediate_size=128 if int4 else 96, num_hidden_layers=4,
         num_attention_heads=4, num_key_value_heads=2, head_dim=32,
         linear_key_head_dim=16, linear_value_head_dim=32,
         linear_num_key_heads=2, linear_num_value_heads=4, linear_conv_kernel_dim=4,
@@ -35,13 +35,33 @@ def fixture(path):
     model.to(torch.bfloat16).save_pretrained(path)
 
 
+def read_group64(stream, offset, elements, first, count, bits):
+    n = count * 64
+    if bits == 8:
+        stream.seek(offset + first * 64)
+        signed = np.frombuffer(stream.read(n), dtype="i1")
+    else:
+        stream.seek(offset + first * 32)
+        packed = np.frombuffer(stream.read(n // 2), dtype="u1")
+        code = ((packed[:, None] >> np.array([0, 4], dtype="u1")) & 15).ravel()
+        if bits == 6:
+            stream.seek(offset + elements // 2 + first * 16)
+            packed = np.frombuffer(stream.read(n // 4), dtype="u1")
+            high = ((packed[:, None] >> np.array([0, 2, 4, 6], dtype="u1")) & 3).ravel()
+            code |= high << 4
+        signed = code.astype("i2") - (1 << (bits - 1))
+    stream.seek(offset + elements // 8 * bits + first * 4)
+    scales = np.frombuffer(stream.read(count * 4), dtype="<f4")
+    return (signed.reshape(-1, 64) * scales[:, None]).ravel()
+
+
 def reference(checkpoint, packed, prompt, weight_format):
     config = json.loads((checkpoint / "config.json").read_text())
     model_type = Qwen3_5ForConditionalGeneration if "text_config" in config else Qwen3_5ForCausalLM
     model = model_type.from_pretrained(
         checkpoint, dtype=torch.float32, attn_implementation="eager").eval()
     if weight_format:
-        # Independently dequantize the packed matrices for the Q8 numerical reference.
+        # Independently dequantize the packed matrices for the numerical reference.
         offset = 96
         weights = model.state_dict()
         with packed.open("rb") as stream, torch.no_grad():
@@ -49,6 +69,15 @@ def reference(checkpoint, packed, prompt, weight_format):
                 offset += -offset % 16
                 if len(shape) != 2:
                     offset += math.prod(shape) * 4
+                    continue
+                if weight_format >= 3:
+                    elements = math.prod(shape)
+                    blocks, bits = elements // 64, group64_bits(weight_format, name)
+                    for first in range(0, blocks, 32768):
+                        count = min(32768, blocks - first)
+                        values = read_group64(stream, offset, elements, first, count, bits)
+                        weights[name].view(-1)[first * 64:(first + count) * 64].copy_(torch.from_numpy(values))
+                    offset += elements // 8 * bits + blocks * 4
                     continue
                 blocks = shape[0] * shape[1] // 32
                 stream.seek(offset)
@@ -104,6 +133,15 @@ def compare(label, actual, expected, atol, rtol):
     np.testing.assert_array_equal(actual.argmax(axis=-1), expected.argmax(axis=-1))
 
 
+def perplexity(logits, tokens):
+    targets = np.asarray(tokens[1:])
+    logits = logits[:-1].astype(np.float64)
+    shift = logits.max(axis=1)
+    log_partition = shift + np.log(np.exp(logits - shift[:, None]).sum(axis=1))
+    observed = logits[np.arange(len(targets)), targets]
+    return float(np.exp(np.mean(log_partition - observed)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, help="omit to build a small BF16 fixture")
@@ -116,6 +154,8 @@ def main():
     precision = parser.add_mutually_exclusive_group()
     precision.add_argument("--q8", action="store_true", help="check Q8 only")
     precision.add_argument("--q8-planar", action="store_true", help="check planar Q8 only")
+    precision.add_argument("--int4", action="store_true", help="check INT4 model weights")
+    parser.add_argument("--head-bits", type=int, choices=(4, 6, 8), default=4)
     precision.add_argument("--both", action="store_true", help="check BF16 and Q8")
     parser.add_argument("--tokens", nargs="+", type=int, default=[15, 21, 34, 9, 15, 8, 55, 89, 21])
     parser.add_argument("--atol", type=float, default=2e-4)
@@ -127,7 +167,9 @@ def main():
     parser.add_argument("--decode-batch", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--bf16-gemv", action="store_true")
     args = parser.parse_args()
-    if args.bf16_gemv and (args.q8 or args.q8_planar or args.both):
+    if not args.int4 and args.head_bits != 4:
+        parser.error("--head-bits requires --int4")
+    if args.bf16_gemv and (args.q8 or args.q8_planar or args.int4 or args.both):
         parser.error("--bf16-gemv requires BF16")
     q8_options = (
         ("--q8-gemv-packed", args.q8_gemv_packed),
@@ -152,7 +194,7 @@ def main():
     if args.q8_fast and not (args.q8 or args.q8_planar):
         parser.error("--q8-fast requires --q8 or --q8-planar")
     if (args.q8 or args.q8_planar or args.both) and args.prefill_chunk > 1:
-        parser.error("chunked prefill requires BF16 weights")
+        parser.error("chunked prefill currently supports BF16 and INT4 model files")
     if args.gdn_block and args.prefill_chunk == 1:
         parser.error("--gdn-block requires --prefill-chunk greater than 1")
     torch.set_num_threads(2)
@@ -161,13 +203,13 @@ def main():
         work = Path(work)
         checkpoint = args.checkpoint or work / "fixture"
         if not args.checkpoint:
-            fixture(checkpoint)
+            fixture(checkpoint, int4=args.int4)
         packed_dir = args.packed_dir or work
         packed_dir.mkdir(parents=True, exist_ok=True)
         original = reference(checkpoint, None, args.tokens, False)
-        formats = [0, 1] if args.both else [2 if args.q8_planar else int(args.q8)]
-        for weight_format in formats:
-            label = ("BF16", "Q8", "Q8-planar")[weight_format]
+        selected = int4_weight_format(args.head_bits) if args.int4 else 2 if args.q8_planar else int(args.q8)
+        for weight_format in ([0, 1] if args.both else [selected]):
+            label = f"INT4-head{args.head_bits}" if args.int4 else ("BF16", "Q8", "Q8-planar")[weight_format]
             packed = packed_dir / f"qwen35-{label.lower()}.bin"
             print(f"Checking {label}", flush=True)
             pack(checkpoint, packed, weight_format)
@@ -175,8 +217,13 @@ def main():
             if weight_format:
                 delta = np.abs(expected - original)
                 greedy = np.count_nonzero(expected.argmax(axis=-1) == original.argmax(axis=-1))
-                print(f"Q8 drift: max_abs={delta.max():.7g} mean_abs={delta.mean():.7g} "
+                print(f"{label} drift: max_abs={delta.max():.7g} mean_abs={delta.mean():.7g} "
                       f"greedy={greedy}/{len(expected)}", flush=True)
+            if args.int4 and len(args.tokens) > 1:
+                bf16_ppl = perplexity(original, args.tokens)
+                int4_ppl = perplexity(expected, args.tokens)
+                print(f"Prompt PPL: BF16={bf16_ppl:.6f} INT4={int4_ppl:.6f} delta={int4_ppl-bf16_ppl:+.6f}",
+                      flush=True)
             for backend in backends:
                 check = f"{label}/{backend}"
                 try:

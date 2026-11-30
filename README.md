@@ -141,6 +141,12 @@ Metal 可用 `--decode-batch 4` 将后续最多四步 greedy generation 编入�
 
 [原始 Q8](benchmarks/results/decode-compare-original.json) · [planar](benchmarks/results/decode-compare-planar.json) · [batch4](benchmarks/results/decode-compare-batch4.json)
 
+### INT4 Group 64
+
+`tools/pack.py --int4 --head-bits 4|6|8` 可生成模型主体 Q4 的文件，embedding 和 LM head 共享同一张指定精度的矩阵。CPU 与 Metal 从文件中读取对应格式。
+
+[INT4 布局、CPU 结果与验收](docs/optimization-log/017-metal-int4-group64.md)
+
 ## 优化日志
 
 [按步骤阅读实现、数值验收和性能增量](docs/optimization-log/README.md)。
