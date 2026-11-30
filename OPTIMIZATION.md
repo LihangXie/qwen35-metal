@@ -32,3 +32,7 @@ CPU 和 Metal 宿主程序构建通过，BF16、原 Q8、planar Q8 的 CPU fixtu
 基线提交为 `9b45628`。`metal_backend.hpp::Metal::open_encoder` 和 `collect_budget` 为主体 GEMV 与 LM Head 采集 GPU 时间戳。`qwen.cpp::DecodeProfile` 与 `tools/benchmark.py::summarize` 汇总每 token 的 Host、LM Head、主体 GEMV 和 GPU 剩余时间。测量模式保留每步一次提交及一次等待，另计计数器读取开销。基线与采样组的 GPU span、生成 token 和分项时间一起验收。详见 [运行命令和计时口径](BENCHMARK.md#q8-decode-分项计时)。
 
 基于 `df9fcf2` 的下一次诊断增加 GDN、Full Attention、杂项与 pass 间空档，并提供逐 dispatch 采样。GEMV 和其他 shader 沿用原实现。脚本汇总三种运行的结果与采样扰动，四项新计时待 M4 实机验收。[拆分与复现](BENCHMARK.md#q8-gpu-剩余时间拆分)
+
+## Metal RMSNorm SIMD 并行
+
+基线为 `eddba54`。三个固定样例的逐 dispatch 采样中，RMSNorm pass 合计 7.33 ms/token，这个口径含采样导致的 pass 切分。原 kernel 每行仅一个线程，串行遍历输入并逐元素写回。现由一个 SIMD group 处理一行，按 lane 交错读取，通过 `simd_sum` 汇总 FP32 平方和，并行应用原有权重与可选 SiLU 门控。保持 dispatch 数和命令提交结构，沿用 CPU reference。规约顺序随之改变，M4 Metal logits 正确性和端到端耗时待验收。

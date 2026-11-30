@@ -410,13 +410,15 @@ kernel void matmul_bf16(device float* s [[buffer(0)]], device const uchar* w [[b
 }
 
 kernel void rms_norm(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
-                     constant Args& a [[buffer(2)]], uint row [[thread_position_in_grid]]) {
+                     constant Args& a [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]], uint width [[threads_per_simdgroup]]) {
     device float* out = s + a.out + row * a.n;
     device const float* x = s + a.x + row * a.n;
     float sum = 0.0f;
-    for (uint i = 0; i < a.n; ++i) sum += x[i] * x[i];
+    for (uint i = lane; i < a.n; i += width) sum += x[i] * x[i];
+    sum = simd_sum(sum);
     float scale = 1.0f / sqrt(sum / float(a.n) + a.eps);
-    for (uint i = 0; i < a.n; ++i) {
+    for (uint i = lane; i < a.n; i += width) {
         float adjusted = unpack_fp32(w + a.w, i) + float(a.p);
         float normalized = (x[i] * scale) * adjusted;
         out[i] = a.groups ? normalized * gated_silu(s[a.y + row * a.n + i]) : normalized;

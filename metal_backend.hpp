@@ -301,7 +301,9 @@ struct Metal {
         encoder->setComputePipelineState(pipeline);
         encoder->setBytes(&a, sizeof(a), 2);
         NS::UInteger width = pipeline->threadExecutionWidth();
-        if (op == Op::ArgmaxTiles || op == Op::ArgmaxFinish) {
+        if (op == Op::Norm) {
+            encoder->dispatchThreadgroups(MTL::Size(count, 1, 1), MTL::Size(width, 1, 1));
+        } else if (op == Op::ArgmaxTiles || op == Op::ArgmaxFinish) {
             encoder->dispatchThreadgroups(MTL::Size(count, 1, 1), MTL::Size(128, 1, 1));
         } else if (op == Op::PlanarSimdMatvec || op == Op::Bf16SimdMatvec || (op == Op::Matvec && int4)) {
             encoder->dispatchThreadgroups(MTL::Size((count + 7) / 8, 1, 1), MTL::Size(64, 1, 1));
