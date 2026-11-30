@@ -54,3 +54,9 @@ CPU 和 Metal 宿主程序构建通过，BF16、原 Q8、planar Q8 的 CPU fixtu
 `infer` 的异步路径交替保留在执行的 command buffer 和已经编码的后继。后继引用 GPU 产生的 token ID。Host 读取当前 token 并判断 EOS 后才提交后继。RoPE 表先写完，CPU 编码过程中不访问正在执行的共享 scratch。实机数字待测。[测试口径与命令](BENCHMARK.md#joined-q8-融合与异步提交)
 
 用 CPU 算子模拟新调度，520 个位置的 logits 匹配，覆盖在位置 512 切回长上下文 Attention。实模型的单步调度计数为 473 → 239。模拟异步输出匹配 8/8，人工构造 EOS 时已编码的后继未提交。Metal 宿主构建通过，Metal shader 和硬件计时仍待实机校验。
+
+## KV 分块解码实验
+
+基线为 `861d595`。`attention_split` 按 Query head × KV 分块派发，每块处理最多 64 个位置并输出局部最大值、指数和及加权 V。 `attention_merge` 将中间量按全局最大值重缩放，合并后应用原输出门控。以 355 个上下文 token 为例，Score 和 V 累加由每层 8 个 threadgroup 改为 48 个，另有 8 个合并组。256 以下沿用原短上下文路径，512 以上的 decode 也可走分块。FP32 KV、GQA 映射和 prefill 保持原状，便于定位收益。
+
+CPU 模拟覆盖 545 个位置，跨越 256 和 512，logits 最大绝对误差为 3.58e-7。独立数值测试覆盖不完整的最后一块和多轮合并，最长 8193 位置。Metal 宿主构建通过，shader 及性能待 M4 验证。问题 140 的基线是 77.07 tok/s 和 12.9753 ms/token。

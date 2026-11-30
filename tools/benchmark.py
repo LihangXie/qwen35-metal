@@ -49,7 +49,7 @@ def load_requests(dataset, checkpoint, question_ids=IDS):
 def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode,
                 q8_gemv_packed=False, q8_fused_mlp=False, q8_lm_head_split=False, gdn_single=False, q8_fast=False,
                 decode_batch=1, bf16_gemv=False, runtime_stats=False, gpu_top_k=0, seed=0,
-                fuse_decode=False, decode_async=False):
+                fuse_decode=False, decode_async=False, flash_decode=False):
     cmd = [str(binary.resolve()), str(model), "--backend", backend, "--benchmark",
            "--prefill-chunk", str(chunk), "--generate", str(OUTPUT_TOKENS), *map(str, ids)]
     if bf16_gemv:
@@ -62,6 +62,8 @@ def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode,
         cmd += ["--gpu-top-k", str(gpu_top_k), "--seed", str(seed)]
     if fuse_decode:
         cmd.append("--fuse-decode")
+    if flash_decode:
+        cmd.append("--flash-decode")
     if decode_async:
         cmd.append("--decode-async")
     if block_gdn:
@@ -195,6 +197,7 @@ def main():
     parser.add_argument("--gpu-top-k", type=int, choices=range(1, 33), default=0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--fuse-decode", action="store_true")
+    parser.add_argument("--flash-decode", action="store_true")
     parser.add_argument("--decode-async", action="store_true")
     parser.add_argument("--bf16-gemv", action="store_true")
     parser.add_argument("--runtime-stats", action="store_true")
@@ -207,6 +210,8 @@ def main():
         parser.error("--gpu-top-k requires metal without per-token profiling")
     if args.fuse_decode and (not args.model or args.backend == "cpu" or args.prefill_chunk > 1):
         parser.error("--fuse-decode requires an explicit planar Q8 model and a Metal backend")
+    if args.flash_decode and not args.fuse_decode:
+        parser.error("--flash-decode requires --fuse-decode")
     if args.decode_async and (not args.gpu_top_k or args.decode_batch != 1):
         parser.error("--decode-async requires --gpu-top-k with single-token decode")
     if not 0 <= args.seed <= 0xffffffff:
@@ -244,7 +249,7 @@ def main():
                                   args.gdn_block, args.profile_decode, args.q8_gemv_packed,
                                   args.q8_fused_mlp, args.q8_lm_head_split, args.gdn_single, args.q8_fast,
                                   args.decode_batch, args.bf16_gemv, args.runtime_stats, args.gpu_top_k,
-                                  args.seed, args.fuse_decode, args.decode_async)
+                                  args.seed, args.fuse_decode, args.decode_async, args.flash_decode)
                 row.update(question_id=question_id, category=category, trial=trial + 1)
                 rows.append(row)
                 print(f"{model.stem} {len(rows)}/{len(requests) * args.repeat}: "
@@ -262,7 +267,7 @@ def main():
                   gdn_single=args.gdn_single, q8_fast=args.q8_fast,
                   decode_batch=args.decode_batch, bf16_gemv=args.bf16_gemv, runtime_stats=args.runtime_stats,
                   gpu_top_k=args.gpu_top_k, seed=args.seed, fuse_decode=args.fuse_decode,
-                  decode_async=args.decode_async,
+                  decode_async=args.decode_async, flash_decode=args.flash_decode,
                   repeat=args.repeat, platform=platform.platform(), groups=groups)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")

@@ -181,6 +181,7 @@ def main():
     parser.add_argument("--decode-batch", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--gpu-sampling", action="store_true", help="verify GPU greedy and seeded Top-K sampling")
     parser.add_argument("--fuse-decode", action="store_true", help="verify fused planar Q8 kernels")
+    parser.add_argument("--flash-decode", action="store_true", help="verify split-KV attention starting at position 256")
     parser.add_argument("--decode-async", action="store_true", help="verify asynchronous GPU greedy decode")
     parser.add_argument("--bf16-gemv", action="store_true")
     args = parser.parse_args()
@@ -203,6 +204,10 @@ def main():
         if not args.q8_planar:
             parser.error("--fuse-decode requires planar Q8")
         extra_flags.append("--fuse-decode")
+    if args.flash_decode:
+        if not args.fuse_decode:
+            parser.error("--flash-decode requires --fuse-decode")
+        extra_flags.append("--flash-decode")
     if args.bf16_gemv:
         extra_flags.append("--bf16-gemv")
     if args.gdn_single:

@@ -26,6 +26,8 @@
 
 using U = uint32_t;
 constexpr U max_prefill_chunk = 32;
+constexpr U attention_tile_positions = 64;
+constexpr U flash_decode_min_positions = 256;
 
 struct Mapping {
     const uint8_t* data;
@@ -172,7 +174,7 @@ struct Model {
 };
 
 enum class Op { Embed, Matvec, Norm, Rope, Copy, Scores, Softmax, Context, Add, SwiGLU, SigmoidGate, Conv, L2, Decay, Delta, Matmul, DeltaBlock, FusedMlp, SplitMatvec, PlanarSimdMatvec, ArgmaxTiles, ArgmaxFinish, Bf16SimdMatvec, TopKTiles, TopKFinish,
-                ResidualNorm, AttentionPrep, AttentionStep, ConvNorm, DeltaGates, Count };
+                ResidualNorm, AttentionPrep, AttentionStep, ConvNorm, DeltaGates, AttentionSplit, AttentionMerge, Count };
 
 static bool is_budget_profile(std::string_view mode) {
     return mode == "budget" || mode == "budget-detail" || mode == "budget-kernels";
@@ -226,7 +228,8 @@ struct DecodeProfile {
         constexpr const char* names[] = {
             "embed", "gemv", "norm", "rope", "copy", "scores", "softmax", "context",
             "add", "swiglu", "sigmoid_gate", "conv", "l2", "decay", "delta", "gemm", "delta_block", "fused_mlp", "split_gemv", "planar_simd_gemv", "argmax_tiles", "argmax_finish", "bf16_simd_gemv", "topk_tiles", "topk_finish",
-            "residual_norm", "attention_prep", "attention_step", "delta_conv_norm", "delta_recur_gates"
+            "residual_norm", "attention_prep", "attention_step", "delta_conv_norm", "delta_recur_gates",
+            "attention_split", "attention_merge"
         };
         static_assert(std::size(names) == size_t(Op::Count));
         const char* timing = budget ? "gpu_compute_pass_counters" : metal ? "gpu_command_buffer" : "cpu_clock";
@@ -495,6 +498,8 @@ struct Cpu {
         case Op::ResidualNorm:
         case Op::AttentionPrep:
         case Op::AttentionStep:
+        case Op::AttentionSplit:
+        case Op::AttentionMerge:
         case Op::ConvNorm:
         case Op::DeltaGates:
         case Op::PlanarSimdMatvec:
@@ -514,12 +519,13 @@ struct State {
     U x, norm, q, k, v, att, delta, gate, up, cos, sin, scores, keys, values, logits, size;
     U packed_q, attention_gate, mixed, z, beta, decay, delta_gate, history, recurrent;
     U batch_tokens = 0, argmax_tiles = 0;
+    U attention_partials = 0;
     U gpu_top_k;
     bool block_gdn, single_gdn;
     std::vector<float> inv_freq;
 
     State(const Config& c, U context, U chunk, bool dump, bool block_gdn, bool single_gdn, U decode_batch = 1,
-          U gpu_top_k = 0, U decode_rope_slots = 0)
+          U gpu_top_k = 0, U decode_rope_slots = 0, bool flash_decode = false)
         : gpu_top_k(gpu_top_k), block_gdn(block_gdn), single_gdn(single_gdn), inv_freq(c.rotary / 2) {
         size_t next = 0;
         auto alloc = [&](size_t count) {
@@ -547,6 +553,10 @@ struct State {
         for (U i = 0; i < c.layers; ++i) full_count += c.full(i);
         size_t cache = size_t(full_count) * context * c.kvdim();
         keys = alloc(cache); values = alloc(cache);
+        if (flash_decode && full_count && context >= flash_decode_min_positions) {
+            size_t tiles = (context + attention_tile_positions - 1) / attention_tile_positions;
+            attention_partials = alloc(tiles * c.heads * (c.head + 2));
+        }
         logits = alloc(size_t(c.vocab) * (dump ? chunk : 1));
         history = alloc(size_t(c.layers - full_count) * c.mixed() * c.conv);
         recurrent = alloc(size_t(c.layers - full_count) * c.linear_v() * c.linear_kd);
@@ -568,10 +578,11 @@ struct State {
 
     template<class Backend>
     void forward(Backend& b, const Model& model, std::span<const U> tokens,
-                 U pos, U context, bool output, bool dump = false, U sample_out = 0, U seed = 0) const {
+                 U pos, U context, bool output, bool dump = false, U sample_out = 0, U seed = 0,
+                 bool decoding = false) const {
         prepare_rope(b.data(), pos, static_cast<U>(tokens.size()));
         b.begin();
-        encode(b, model, tokens, pos, context, output, dump);
+        encode(b, model, tokens, pos, context, output, dump, 0, 0, decoding);
         if (sample_out) sample(b, model.c, sample_out, pos + static_cast<U>(tokens.size()) - 1, seed);
         b.end();
     }
@@ -591,11 +602,13 @@ struct State {
 
     template<class Backend>
     void encode(Backend& b, const Model& model, std::span<const U> tokens,
-                U pos, U context, bool output, bool dump, U gpu_token = 0, U rope_slot = 0) const {
+                U pos, U context, bool output, bool dump, U gpu_token = 0, U rope_slot = 0,
+                bool decoding = false) const {
         const auto& c = model.c;
         U count = static_cast<U>(tokens.size()), half = c.rotary / 2;
         bool joined = model.joined_q8 && b.q8_fast && count == 1;
         bool fused = b.fuse_decode && count == 1;
+        bool split_attention = fused && attention_partials && (decoding || dump) && pos + 1 >= flash_decode_min_positions;
         auto mv = [&](U out, U in, U w, U rows, U cols, bool finish_group = true, bool whole_plane = false) {
             U scales = model.joined_q8 && !whole_plane ? model.scale_offset(w) : 0;
             b.run(Op::Matvec, {.out=out, .x=in, .w=w, .n=cols, .scale_offset=scales}, rows, finish_group);
@@ -637,14 +650,22 @@ struct State {
                 U value = values + full_index * context * c.kvdim();
                 ++full_index;
                 U groups = c.heads / c.kv_heads;
-                if (fused && pos < 512) {
+                if (split_attention || (fused && pos < 512)) {
                     U rope_offset = rope_slot * half, cache_row = pos * c.kvdim();
                     b.run(Op::AttentionPrep, {.out=q, .x=packed_q, .y=key + cache_row, .w=l.qnorm, .n=c.head,
                                               .p=c.heads, .groups=c.kv_heads, .stride=c.rotary, .aux=l.knorm,
                                               .tokens=cos + rope_offset, .eps=c.eps, .scratch0=sin + rope_offset,
                                               .scratch1=value + cache_row, .scratch2=k}, c.heads + c.kv_heads);
-                    b.run(Op::AttentionStep, {.out=att, .x=q, .y=key, .n=c.head, .p=pos + 1, .groups=groups,
-                                              .stride=c.kvdim(), .scratch0=value, .scratch1=packed_q}, c.heads);
+                    if (split_attention) {
+                        U tiles = pos / attention_tile_positions + 1;
+                        b.run(Op::AttentionSplit, {.out=attention_partials, .x=q, .y=key, .n=c.head, .p=pos + 1,
+                                                   .groups=groups, .stride=c.kvdim(), .aux=tiles, .scratch0=value},
+                              c.heads * tiles);
+                        b.run(Op::AttentionMerge, {.out=att, .x=attention_partials, .y=packed_q, .n=c.head, .p=tiles}, c.heads);
+                    } else {
+                        b.run(Op::AttentionStep, {.out=att, .x=q, .y=key, .n=c.head, .p=pos + 1, .groups=groups,
+                                                  .stride=c.kvdim(), .scratch0=value, .scratch1=packed_q}, c.heads);
+                    }
                 } else {
                     b.run(Op::Copy, {.out=q, .x=packed_q, .n=c.head, .stride=2 * c.head}, count * c.qdim());
                     b.run(Op::Copy, {.out=attention_gate, .x=packed_q + c.head, .n=c.head,
@@ -759,7 +780,7 @@ struct State {
         b.data()[batch_tokens] = std::bit_cast<float>(token);
         b.begin();
         for (U i = 0; i < count; ++i) {
-            encode(b, model, std::span<const U>(&token, 1), pos + i, context, true, false, batch_tokens + i, i);
+            encode(b, model, std::span<const U>(&token, 1), pos + i, context, true, false, batch_tokens + i, i, true);
             sample(b, model.c, batch_tokens + i + 1, pos + i, seed);
         }
         b.end();
@@ -780,6 +801,7 @@ struct Options {
     bool q8_lm_head_split = false;
     bool q8_fast = false;
     bool fuse_decode = false;
+    bool flash_decode = false;
     bool decode_async = false;
     U prefill_chunk = 1;
     U decode_batch = 1;
@@ -838,7 +860,7 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
                     U input = s.batch_tokens + relative % 2;
                     U output = s.batch_tokens + (relative + 1) % 2;
                     b.begin();
-                    s.encode(b, model, std::span<const U>(&token, 1), step, context, true, false, input, relative);
+                    s.encode(b, model, std::span<const U>(&token, 1), step, context, true, false, input, relative, true);
                     s.sample(b, model.c, output, step, o.seed);
                     return b.finish_encoding();
                 };
@@ -877,7 +899,7 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
         b.profile = !o.profile_decode.empty() && pos >= o.prompt.size() ? &profile : nullptr;
         auto decode_start = b.profile ? Clock::now() : Clock::time_point{};
         s.forward(b, model, tokens, pos, context, last_prompt || o.logits, o.logits != nullptr,
-                  sample_out, o.seed);
+                  sample_out, o.seed, pos >= o.prompt.size());
         if (o.benchmark && pos < o.prompt.size() && next == o.prompt.size())
             prefill_to_logits_ms = elapsed_ms(start);
         pos = next;
@@ -983,7 +1005,7 @@ int main(int argc, char** argv) try {
                      "[--eos ID] [--logits FILE] [--benchmark] [--prefill-chunk N] [--gdn-block] [--gdn-single] "
                      "[--gemv-bench head|gate|down] [--gemv-repeat N] "
                      "[--q8-gemv-packed] [--q8-fused-mlp] [--q8-lm-head-split] [--q8-fast] [--bf16-gemv] [--decode-batch N] [--runtime-stats] "
-                     "[--fuse-decode] [--decode-async] [--gpu-top-k N] [--seed N] "
+                     "[--fuse-decode] [--flash-decode] [--decode-async] [--gpu-top-k N] [--seed N] "
                      "[--profile-decode stages|ops|budget|budget-detail|budget-kernels] TOKEN...\n";
         return 2;
     }
@@ -1032,6 +1054,10 @@ int main(int argc, char** argv) try {
         }
         if (arg == "--fuse-decode") {
             options.fuse_decode = true;
+            continue;
+        }
+        if (arg == "--flash-decode") {
+            options.flash_decode = true;
             continue;
         }
         if (arg == "--decode-async") {
@@ -1109,6 +1135,8 @@ int main(int argc, char** argv) try {
     if (options.fuse_decode && (!model.c.planar_q8() ||
         (options.backend != "metal" && options.backend != "metal-step")))
         throw std::runtime_error("--fuse-decode requires planar Q8 weights and a Metal backend");
+    if (options.flash_decode && !options.fuse_decode)
+        throw std::runtime_error("--flash-decode requires --fuse-decode");
     U chunk = std::min<U>(options.prefill_chunk, static_cast<U>(options.prompt.size()));
     if (options.block_gdn && options.prefill_chunk == 1)
         throw std::runtime_error("--gdn-block requires --prefill-chunk greater than 1");
@@ -1130,7 +1158,8 @@ int main(int argc, char** argv) try {
 #endif
     }
     State state(model.c, context, chunk, options.logits != nullptr, options.block_gdn,
-                options.single_gdn, options.decode_batch, options.gpu_top_k, options.decode_async ? options.generate : 0);
+                options.single_gdn, options.decode_batch, options.gpu_top_k,
+                options.decode_async ? options.generate : 0, options.flash_decode);
     if (options.backend == "cpu") {
         Cpu backend(model, state.size);
         infer(backend, model, state, options, context);
@@ -1139,7 +1168,7 @@ int main(int argc, char** argv) try {
         bool argmax = options.gpu_top_k == 1 || (options.gpu_top_k == 0 && options.decode_batch > 1);
         Metal backend(model, state.size, options.backend == "metal-step",
                       options.q8_gemv_packed, options.q8_fused_mlp, options.q8_lm_head_split, options.q8_fast,
-                      argmax, options.bf16_gemv, options.gpu_top_k > 1, options.fuse_decode);
+                      argmax, options.bf16_gemv, options.gpu_top_k > 1, options.fuse_decode, options.flash_decode);
         if (is_budget_profile(options.profile_decode)) backend.init_budget();
         infer(backend, model, state, options, context);
 #endif

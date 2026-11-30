@@ -159,6 +159,8 @@ Metal 可用 `--decode-batch 4` 将后续最多四步 greedy generation 编入�
 
 `--decode-async --gpu-top-k 1` 使用两个 command buffer 重叠当前步 GPU 执行与下一步 CPU 编码，保持逐 token 交付和 EOS 语义。
 
+`--flash-decode --fuse-decode` 在 decode 看到至少 256 个上下文 token 时，将每个 Query head 的 KV 序列按 64 个位置切块。一个 kernel 计算各块的局部输出和 softmax 统计量，另一个 kernel 合并结果。短上下文沿用单组融合 Attention，预填充沿用现有路径。KV 缓存保持 FP32。
+
 | 固定 24 题 Q8 | Decode（tok/s） | TPOT（ms） | TTFT p50（ms） |
 |---|---:|---:|---:|
 | SIMD RMSNorm | 75.05 | 13.32 | 330.85 |

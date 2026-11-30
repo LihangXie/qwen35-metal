@@ -606,6 +606,86 @@ kernel void attention_step(device float* s [[buffer(0)]], constant Args& a [[buf
     }
 }
 
+// One group per query head and 64-position KV tile. A record holds max, mass, and the unnormalized output.
+kernel void attention_split(device float* s [[buffer(0)]], constant Args& a [[buffer(2)]],
+                            uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scores[64], max_parts[4], sum_parts[4];
+    uint head = group / a.aux, first = (group % a.aux) * 64, length = min(64u, a.p - first);
+    uint kv = (head / a.groups) * a.n;
+    device const float* q = s + a.x + head * a.n;
+    device float* partial = s + a.out + group * (a.n + 2);
+    for (uint pos = simd; pos < length; pos += 4) {
+        device const float* key = s + a.y + (first + pos) * a.stride + kv;
+        float dot_product = 0.0f;
+        for (uint i = lane; i < a.n; i += 32) dot_product += q[i] * key[i];
+        float score = simd_sum(dot_product) / sqrt(float(a.n));
+        if (lane == 0) scores[pos] = score;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float score = tid < length ? scores[tid] : -INFINITY;
+    float maximum = simd_max(score);
+    if (lane == 0) max_parts[simd] = maximum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    maximum = max(max(max_parts[0], max_parts[1]), max(max_parts[2], max_parts[3]));
+    float probability = tid < length ? exp(score - maximum) : 0.0f;
+    if (tid < length) scores[tid] = probability;
+    float sum = simd_sum(probability);
+    if (lane == 0) sum_parts[simd] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        partial[0] = maximum;
+        partial[1] = (sum_parts[0] + sum_parts[1]) + (sum_parts[2] + sum_parts[3]);
+    }
+    for (uint i = tid; i < a.n; i += 128) {
+        float context = 0.0f;
+        for (uint pos = 0; pos < length; ++pos)
+            context += scores[pos] * s[a.scratch0 + (first + pos) * a.stride + kv + i];
+        partial[2 + i] = context;
+    }
+}
+
+kernel void attention_merge(device float* s [[buffer(0)]], constant Args& a [[buffer(2)]],
+                            uint head [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float max_parts[4], sum_parts[4], factors[128];
+    uint stride = a.n + 2;
+    device const float* partial = s + a.x + head * a.p * stride;
+    float maximum = -INFINITY;
+    for (uint tile = tid; tile < a.p; tile += 128) maximum = max(maximum, partial[tile * stride]);
+    maximum = simd_max(maximum);
+    if (lane == 0) max_parts[simd] = maximum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    maximum = max(max(max_parts[0], max_parts[1]), max(max_parts[2], max_parts[3]));
+
+    float sum = 0.0f, low = 0.0f, high = 0.0f;
+    for (uint first = 0; first < a.p; first += 128) {
+        uint length = min(128u, a.p - first);
+        if (tid < length) {
+            device const float* tile = partial + (first + tid) * stride;
+            float factor = exp(tile[0] - maximum);
+            factors[tid] = factor;
+            sum += factor * tile[1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint t = 0; t < length; ++t) {
+            device const float* tile = partial + (first + t) * stride + 2;
+            if (tid < a.n) low += factors[t] * tile[tid];
+            if (tid + 128 < a.n) high += factors[t] * tile[tid + 128];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) sum_parts[simd] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = (sum_parts[0] + sum_parts[1]) + (sum_parts[2] + sum_parts[3]);
+    device const float* gate = s + a.y + (2 * head + 1) * a.n;
+    device float* output = s + a.out + head * a.n;
+    if (tid < a.n) output[tid] = (low / sum) / (1.0f + exp(-gate[tid]));
+    if (tid + 128 < a.n) output[tid + 128] = (high / sum) / (1.0f + exp(-gate[tid + 128]));
+}
+
 kernel void rope(device float* s [[buffer(0)]], constant Args& a [[buffer(2)]],
                  uint i [[thread_position_in_grid]]) {
     uint half_dim = a.n / 2, j = i % half_dim;

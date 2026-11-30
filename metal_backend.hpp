@@ -39,7 +39,8 @@ struct Metal {
     MTL::Timestamp cpu_before = 0, gpu_before = 0, cpu_after = 0, gpu_after = 0;
 
     Metal(const Model& model, U size, bool step, bool q8_gemv_packed, bool q8_fused_mlp,
-          bool q8_lm_head_split, bool q8_fast, bool argmax, bool bf16_gemv, bool topk = false, bool fuse_decode = false)
+          bool q8_lm_head_split, bool q8_fast, bool argmax, bool bf16_gemv,
+          bool topk = false, bool fuse_decode = false, bool flash_decode = false)
         : pool(NS::TransferPtr(NS::AutoreleasePool::alloc()->init())),
           device(NS::TransferPtr(MTL::CreateSystemDefaultDevice())), step(step),
           q8_gemv_packed(q8_gemv_packed), q8_fused_mlp(q8_fused_mlp), q8_lm_head_split(q8_lm_head_split),
@@ -76,7 +77,8 @@ struct Metal {
             "sigmoid_gate", "delta_conv", "delta_l2", "delta_decay", "delta_recur", "matmul_bf16", "delta_recur_block",
             "mlp_gate_up_q8", "matvec_q8_split", "matvec_q8_planar_simd", "argmax_tiles", "argmax_finish",
             "matvec_bf16_simd", "topk_tiles", "topk_finish",
-            "residual_norm", "attention_prep", "attention_step", "delta_conv_norm", "delta_recur_gates"
+            "residual_norm", "attention_prep", "attention_step", "delta_conv_norm", "delta_recur_gates",
+            "attention_split", "attention_merge"
         };
         static_assert(std::size(names) == size_t(Op::Count));
         for (size_t i = 0; i < pipes.size(); ++i) {
@@ -84,6 +86,7 @@ struct Metal {
             bool topk_pipe = i == size_t(Op::TopKTiles) || i == size_t(Op::TopKFinish);
             if ((argmax_pipe && !argmax) || (topk_pipe && !topk)) continue;
             if (i >= size_t(Op::ResidualNorm) && !fuse_decode) continue;
+            if (i >= size_t(Op::AttentionSplit) && !flash_decode) continue;
             if (i == size_t(Op::Bf16SimdMatvec) && !bf16_gemv) continue;
             if (i == size_t(Op::FusedMlp) && !q8_fused_mlp) continue;
             if (i == size_t(Op::PlanarSimdMatvec) && !planar_q8) continue;
@@ -99,7 +102,7 @@ struct Metal {
                 if (pipes[i]->threadExecutionWidth() != 32 || pipes[i]->maxTotalThreadsPerThreadgroup() < 128)
                     throw std::runtime_error("GPU sampling requires four 32-lane SIMD groups");
             }
-            if (i == size_t(Op::AttentionStep) &&
+            if ((i == size_t(Op::AttentionStep) || i == size_t(Op::AttentionSplit) || i == size_t(Op::AttentionMerge)) &&
                 (pipes[i]->threadExecutionWidth() != 32 || pipes[i]->maxTotalThreadsPerThreadgroup() < 128))
                 throw std::runtime_error("fused attention requires four 32-lane SIMD groups");
             if (i == size_t(Op::DeltaGates) && pipes[i]->threadExecutionWidth() != 32)
@@ -302,6 +305,7 @@ struct Metal {
                 return Pass::Gdn;
             case Op::Copy: case Op::Scores: case Op::Softmax: case Op::Context: case Op::SigmoidGate:
             case Op::AttentionPrep: case Op::AttentionStep:
+            case Op::AttentionSplit: case Op::AttentionMerge:
                 return Pass::Attention;
             default:
                 return Pass::Misc;
@@ -336,7 +340,8 @@ struct Metal {
         if (op == Op::Norm || op == Op::ResidualNorm || op == Op::AttentionPrep || op == Op::ConvNorm) {
             encoder->dispatchThreadgroups(MTL::Size(count, 1, 1), MTL::Size(width, 1, 1));
         } else if (op == Op::ArgmaxTiles || op == Op::ArgmaxFinish ||
-                   op == Op::TopKTiles || op == Op::TopKFinish || op == Op::AttentionStep) {
+                   op == Op::TopKTiles || op == Op::TopKFinish || op == Op::AttentionStep ||
+                   op == Op::AttentionSplit || op == Op::AttentionMerge) {
             encoder->dispatchThreadgroups(MTL::Size(count, 1, 1), MTL::Size(128, 1, 1));
         } else if (op == Op::PlanarSimdMatvec || op == Op::Bf16SimdMatvec || (op == Op::Matvec && int4)) {
             encoder->dispatchThreadgroups(MTL::Size((count + 7) / 8, 1, 1), MTL::Size(64, 1, 1));
