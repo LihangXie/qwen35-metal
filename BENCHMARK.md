@@ -47,3 +47,23 @@ done
 [Apple GPU 带宽计数器](https://developer.apple.com/documentation/xcode/measuring-the-gpus-use-of-memory-bandwidth) · [GPU 性能计数器](https://developer.apple.com/documentation/xcode/analyzing-apple-gpu-performance-using-counter-statistics)
 
 [CPU 冒烟原始记录](benchmarks/results/p0-cpu-smoke.json)只用于校验报告的 prefill 口径与输出格式。
+
+## P0-1 M4 实测
+
+固定 24 题，每题生成 16 token。BF16 两组都使用 chunk32 和 GDN block。Q8 planar 使用 `--q8-fast`。
+
+| 配置 | Decode（tok/s） | TPOT（ms） | Dispatch/token | Barrier/token | CPU 编码（ms/token） | GPU span（ms/token） |
+|---|---:|---:|---:|---:|---:|---:|
+| BF16 原版 | 34.23 | 29.21 | 471 | 471 | 0.049 | 28.60 |
+| BF16 多行 SIMD | 36.48 | 27.41 | 471 | 471 | 0.051 | 26.78 |
+| Q8 planar | 50.44 | 19.83 | 471 | 381 | 0.087 | 19.11 |
+
+| 实际矩阵 | BF16 原版 GB/s | BF16 SIMD GB/s | Q8 原版 GB/s | Q8 planar GB/s |
+|---|---:|---:|---:|---:|
+| Head | 89.46 | 92.26 | 89.67 | 96.81 |
+| Gate | 75.75 | 85.64 | 58.71 | 48.13 |
+| Down | 38.76 | 59.91 | 19.04 | 53.94 |
+
+BF16 SIMD 端到端吞吐提高 6.6%。Head 达到 90 GB/s 的形状级目标。Q8 planar 在 down 显著改善，gate 的耗时反而增加约 22%。这组单算子数据进一步支持按形状比较 kernel。CPU 编码不到 0.1 ms/token，GPU span 占大部分整步时间。两种模式都有 471 次 dispatch，全部显式 barrier 与实际 GPU 空档的关系仍需 trace。
+
+原始 `p0-gemv-*.json` 与端到端 `p0-*.json` 保存在 [benchmarks/results](benchmarks/results/)。

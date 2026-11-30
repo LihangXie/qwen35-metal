@@ -1,0 +1,1 @@
+{"tensor":"gate","rows":3584,"cols":1024,"weight_bytes":7340032,"repeats":30,"gpu_ms_mean":0.0969042,"effective_weight_gb_s":75.7453,"checksum":38.3029,"runtime_stats":{"command_buffers":30,"dispatches":30,"syncs":30,"barriers":30,"gpu_timed_buffers":30,"encode_ms":0.270875,"wait_ms":12.2036,"gpu_ms":2.90712}}
