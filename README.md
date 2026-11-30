@@ -125,11 +125,21 @@ Metal Q8 可用 `--q8-fused-mlp` 将 gate 投影、up 投影和 SwiGLU 合为一
 
 ### MLX 式 Q8 GEMV
 
-连续 Q8 权重的大矩阵路径使用 MLX `qmv_fast` 的线程分工。每个 SIMD group 负责四行点积，每个 threadgroup 共处理八行。实机生成速度待测。[源码依据与验证](docs/optimization-log/014-metal-mlx-q8-gemv.md)
+连续 Q8 权重的大矩阵路径使用 MLX `qmv_fast` 的线程分工。每个 SIMD group 负责四行点积，每个 threadgroup 共处理八行。在下方 24 题对照中记录了整条路径的实测速率。[源码依据与验证](docs/optimization-log/014-metal-mlx-q8-gemv.md)
 
 ### 批量提交 greedy decode
 
-Metal 可用 `--decode-batch 4` 将后续最多四步 greedy generation 编入一次提交。首 token 单独交付，后续按批返回。性能仍需实机验证。[设计与计时口径](docs/optimization-log/015-metal-decode-batch.md)
+Metal 可用 `--decode-batch 4` 将后续最多四步 greedy generation 编入一次提交。首 token 单独交付，后续按批返回。实测收益见下表。[设计与计时口径](docs/optimization-log/015-metal-decode-batch.md)
+
+| Metal Q8 配置 | TTFT p50（ms） | 平均 TPOT（ms） | ITL p95（ms） | Decode（tok/s） |
+|---|---:|---:|---:|---:|
+| 原始 Q8 | 636.79 | 22.15 | 24.79 | 45.15 |
+| planar Q8 + q8-fast | 565.06 | 20.61 | 21.53 | 48.52 |
+| planar Q8 + q8-fast + batch4 | 601.54 | 20.46 | 82.93 | 48.89 |
+
+优化的逐步路径相对原版平均 TPOT 降低 6.9%。batch4 在该配置上只再降低 0.16 ms/token，ITL p95 为 82.93 ms。流式生成的对照采用逐 token 交付。
+
+[原始 Q8](benchmarks/results/decode-compare-original.json) · [planar](benchmarks/results/decode-compare-planar.json) · [batch4](benchmarks/results/decode-compare-batch4.json)
 
 ## 优化日志
 
