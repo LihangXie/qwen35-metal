@@ -25,7 +25,7 @@ struct Metal {
     bool lm_head = false;
 
     Metal(const Model& model, U size, bool step, bool q8_gemv_packed, bool q8_fused_mlp,
-          bool q8_lm_head_split, bool q8_fast)
+          bool q8_lm_head_split, bool q8_fast, bool batched_decode)
         : pool(NS::TransferPtr(NS::AutoreleasePool::alloc()->init())),
           device(NS::TransferPtr(MTL::CreateSystemDefaultDevice())), step(step),
           q8_gemv_packed(q8_gemv_packed), q8_fused_mlp(q8_fused_mlp), q8_lm_head_split(q8_lm_head_split),
@@ -59,10 +59,11 @@ struct Metal {
             "rms_norm", "rope", "copy_values", "attention_scores", "softmax",
             "attention_context", "residual_add", "swiglu",
             "sigmoid_gate", "delta_conv", "delta_l2", "delta_decay", "delta_recur", "matmul_bf16", "delta_recur_block",
-            "mlp_gate_up_q8", "matvec_q8_split", "matvec_q8_planar_simd"
+            "mlp_gate_up_q8", "matvec_q8_split", "matvec_q8_planar_simd", "argmax_tiles", "argmax_finish"
         };
         static_assert(std::size(names) == size_t(Op::Count));
         for (size_t i = 0; i < pipes.size(); ++i) {
+            if ((i == size_t(Op::ArgmaxTiles) || i == size_t(Op::ArgmaxFinish)) && !batched_decode) continue;
             if (i == size_t(Op::FusedMlp) && !q8_fused_mlp) continue;
             if (i == size_t(Op::PlanarSimdMatvec) && !planar_q8) continue;
             if (i == size_t(Op::SplitMatvec) && !(q8_lm_head_split || (q8_fast && !planar_q8))) continue;
@@ -70,6 +71,10 @@ struct Metal {
             if (!function) throw std::runtime_error(std::string("missing Metal shader ") + names[i]);
             pipes[i] = NS::TransferPtr(device->newComputePipelineState(function.get(), &error));
             if (!pipes[i]) fail(names[i], error);
+            if (i == size_t(Op::ArgmaxTiles) || i == size_t(Op::ArgmaxFinish)) {
+                if (pipes[i]->threadExecutionWidth() != 32 || pipes[i]->maxTotalThreadsPerThreadgroup() < 128)
+                    throw std::runtime_error("GPU argmax requires four 32-lane SIMD groups");
+            }
         }
         if (q8_gemv_packed && pipes[size_t(Op::Matvec)]->threadExecutionWidth() != 32)
             throw std::runtime_error("packed Q8 GEMV requires 32 SIMD lanes");
@@ -146,7 +151,9 @@ struct Metal {
         encoder->setComputePipelineState(pipeline);
         encoder->setBytes(&a, sizeof(a), 2);
         NS::UInteger width = pipeline->threadExecutionWidth();
-        if (op == Op::PlanarSimdMatvec) {
+        if (op == Op::ArgmaxTiles || op == Op::ArgmaxFinish) {
+            encoder->dispatchThreadgroups(MTL::Size(count, 1, 1), MTL::Size(128, 1, 1));
+        } else if (op == Op::PlanarSimdMatvec) {
             encoder->dispatchThreadgroups(MTL::Size((count + 7) / 8, 1, 1), MTL::Size(64, 1, 1));
         } else if (op == Op::SplitMatvec || (op == Op::Matvec && planar_q8)) {
             encoder->dispatchThreadgroups(MTL::Size((count + 1) / 2, 1, 1), MTL::Size(128, 1, 1));

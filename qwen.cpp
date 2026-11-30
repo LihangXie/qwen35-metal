@@ -140,7 +140,7 @@ struct Model {
     }
 };
 
-enum class Op { Embed, Matvec, Norm, Rope, Copy, Scores, Softmax, Context, Add, SwiGLU, SigmoidGate, Conv, L2, Decay, Delta, Matmul, DeltaBlock, FusedMlp, SplitMatvec, PlanarSimdMatvec, Count };
+enum class Op { Embed, Matvec, Norm, Rope, Copy, Scores, Softmax, Context, Add, SwiGLU, SigmoidGate, Conv, L2, Decay, Delta, Matmul, DeltaBlock, FusedMlp, SplitMatvec, PlanarSimdMatvec, ArgmaxTiles, ArgmaxFinish, Count };
 using Clock = std::chrono::steady_clock;
 
 static double elapsed_ms(Clock::time_point start) {
@@ -169,7 +169,7 @@ struct DecodeProfile {
     void print(bool metal) const {
         constexpr const char* names[] = {
             "embed", "gemv", "norm", "rope", "copy", "scores", "softmax", "context",
-            "add", "swiglu", "sigmoid_gate", "conv", "l2", "decay", "delta", "gemm", "delta_block", "fused_mlp", "split_gemv", "planar_simd_gemv"
+            "add", "swiglu", "sigmoid_gate", "conv", "l2", "decay", "delta", "gemm", "delta_block", "fused_mlp", "split_gemv", "planar_simd_gemv", "argmax_tiles", "argmax_finish"
         };
         static_assert(std::size(names) == size_t(Op::Count));
         std::cerr << "PROFILE {\"timing\":\"" << (metal ? "gpu_command_buffer" : "cpu_clock")
@@ -399,6 +399,8 @@ struct Cpu {
                 run_op(Op::Delta, step, count);
             }
             break;
+        case Op::ArgmaxFinish:
+        case Op::ArgmaxTiles:
         case Op::PlanarSimdMatvec:
         case Op::SplitMatvec:
         case Op::FusedMlp:
@@ -415,10 +417,11 @@ struct Cpu {
 struct State {
     U x, norm, q, k, v, att, delta, gate, up, cos, sin, scores, keys, values, logits, size;
     U packed_q, attention_gate, mixed, z, beta, decay, delta_gate, history, recurrent;
+    U batch_tokens = 0, argmax_tiles = 0;
     bool block_gdn, single_gdn;
     std::vector<float> inv_freq;
 
-    State(const Config& c, U context, U chunk, bool dump, bool block_gdn, bool single_gdn)
+    State(const Config& c, U context, U chunk, bool dump, bool block_gdn, bool single_gdn, U decode_batch = 1)
         : block_gdn(block_gdn), single_gdn(single_gdn), inv_freq(c.rotary / 2) {
         size_t next = 0;
         auto alloc = [&](size_t count) {
@@ -435,7 +438,12 @@ struct State {
         packed_q = rows(2 * c.qdim()); attention_gate = rows(c.qdim());
         mixed = rows(c.mixed()); z = rows(c.linear_v());
         beta = rows(c.linear_vh); decay = rows(c.linear_vh); delta_gate = alloc(size_t(2) * c.linear_vh * (block_gdn ? chunk : 1));
-        cos = rows(c.rotary / 2); sin = rows(c.rotary / 2);
+        size_t rope_slots = size_t(std::max(chunk, decode_batch)) * (c.rotary / 2);
+        cos = alloc(rope_slots); sin = alloc(rope_slots);
+        if (decode_batch > 1) {
+            batch_tokens = alloc(decode_batch + 1);
+            argmax_tiles = alloc((c.vocab + 1023) / 1024);
+        }
         scores = alloc(size_t(c.heads) * context);
         U full_count = 0;
         for (U i = 0; i < c.layers; ++i) full_count += c.full(i);
@@ -449,18 +457,31 @@ struct State {
             inv_freq[j] = 1.0f / std::pow(c.theta, float(2 * j) / c.rotary);
     }
 
-    template<class Backend>
-    void forward(Backend& b, const Model& model, std::span<const U> tokens,
-                 U pos, U context, bool output, bool dump = false) const {
-        const auto& c = model.c;
-        U count = static_cast<U>(tokens.size()), half = c.rotary / 2;
+    void prepare_rope(float* scratch, U pos, U count) const {
+        U half = static_cast<U>(inv_freq.size());
         for (U t = 0; t < count; ++t) {
             for (U j = 0; j < half; ++j) {
                 float angle = float(pos + t) * inv_freq[j];
-                b.data()[cos + t * half + j] = std::cos(angle);
-                b.data()[sin + t * half + j] = std::sin(angle);
+                scratch[cos + t * half + j] = std::cos(angle);
+                scratch[sin + t * half + j] = std::sin(angle);
             }
         }
+    }
+
+    template<class Backend>
+    void forward(Backend& b, const Model& model, std::span<const U> tokens,
+                 U pos, U context, bool output, bool dump = false) const {
+        prepare_rope(b.data(), pos, static_cast<U>(tokens.size()));
+        b.begin();
+        encode(b, model, tokens, pos, context, output, dump);
+        b.end();
+    }
+
+    template<class Backend>
+    void encode(Backend& b, const Model& model, std::span<const U> tokens,
+                U pos, U context, bool output, bool dump, U gpu_token = 0, U rope_slot = 0) const {
+        const auto& c = model.c;
+        U count = static_cast<U>(tokens.size()), half = c.rotary / 2;
         auto mv = [&](U out, U in, U w, U rows, U cols, bool finish_group = true) {
             b.run(Op::Matvec, {.out=out, .x=in, .w=w, .n=cols}, rows, finish_group);
         };
@@ -472,13 +493,14 @@ struct State {
             b.run(Op::Norm, {.out=out, .x=in, .w=w, .n=cols, .p=1, .eps=c.eps}, rows);
         };
         auto rope = [&](U out, U heads, U t) {
-            b.run(Op::Rope, {.out=out, .x=cos + t * half, .y=sin + t * half,
+            U offset = (rope_slot + t) * half;
+            b.run(Op::Rope, {.out=out, .x=cos + offset, .y=sin + offset,
                             .n=c.rotary, .stride=c.head}, heads * half);
         };
 
-        b.begin();
         for (U t = 0; t < count; ++t)
-            b.run(Op::Embed, {.out=x + t * c.dim, .w=model.embedding, .n=c.dim, .p=tokens[t], .aux=c.vocab}, c.dim);
+            b.run(Op::Embed, {.out=x + t * c.dim, .y=gpu_token, .w=model.embedding,
+                             .n=c.dim, .p=tokens[t], .groups=gpu_token != 0, .aux=c.vocab}, c.dim);
         U full_index = 0, linear_index = 0;
         for (U i = 0; i < c.layers; ++i) {
             const auto& l = model.layers[i];
@@ -583,6 +605,19 @@ struct State {
                     mv(out, norm, model.embedding, c.vocab, c.dim);
             }
         }
+    }
+
+    template<class Backend>
+    void decode(Backend& b, const Model& model, U token, U pos, U count, U context) const {
+        prepare_rope(b.data(), pos, count);
+        b.data()[batch_tokens] = float(token);
+        U tiles = (model.c.vocab + 1023) / 1024;
+        b.begin();
+        for (U i = 0; i < count; ++i) {
+            encode(b, model, std::span<const U>(&token, 1), pos + i, context, true, false, batch_tokens + i, i);
+            b.run(Op::ArgmaxTiles, {.out=argmax_tiles, .x=logits, .n=model.c.vocab}, tiles);
+            b.run(Op::ArgmaxFinish, {.out=batch_tokens + i + 1, .x=logits, .y=argmax_tiles, .n=tiles}, 1);
+        }
         b.end();
     }
 };
@@ -601,6 +636,7 @@ struct Options {
     bool q8_lm_head_split = false;
     bool q8_fast = false;
     U prefill_chunk = 1;
+    U decode_batch = 1;
     std::vector<U> prompt;
 };
 
@@ -632,7 +668,24 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
     auto start = std::chrono::steady_clock::now();
     U token = o.prompt.front();
     U steps = context - (o.generate > 0 && !o.logits ? 1 : 0);
-    for (U pos = 0; pos < steps;) {
+    auto emit = [&](double ready_ms) {
+        if (o.benchmark) token_ms.push_back(ready_ms);
+        std::cout << token << '\n';
+        return !o.benchmark && (token == o.eos || (model.c.vocab == 248320 && token == 248044));
+    };
+    bool done = false;
+    for (U pos = 0; pos < steps && !done;) {
+        if (o.decode_batch > 1 && pos >= o.prompt.size()) {
+            U count = std::min(o.decode_batch, steps - pos);
+            s.decode(b, model, token, pos, count, context);
+            double ready_ms = elapsed_ms(start);
+            for (U i = 1; i <= count && !done; ++i) {
+                token = static_cast<U>(b.data()[s.batch_tokens + i]);
+                done = emit(ready_ms);
+            }
+            pos += count;
+            continue;
+        }
         auto tokens = std::span<const U>(&token, 1);
         if (pos < o.prompt.size())
             tokens = std::span(o.prompt).subspan(pos, std::min<size_t>(o.prefill_chunk, o.prompt.size() - pos));
@@ -657,12 +710,7 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
                 profile.wall_ms += std::chrono::duration<double, std::milli>(end - decode_start).count();
                 ++profile.steps;
             }
-            if (o.benchmark) {
-                std::chrono::duration<double, std::milli> delay = std::chrono::steady_clock::now() - start;
-                token_ms.push_back(delay.count());
-            }
-            std::cout << token << '\n';
-            if (!o.benchmark && (token == o.eos || (model.c.vocab == 248320 && token == 248044))) break;
+            done = emit(o.benchmark ? elapsed_ms(start) : 0.0);
         }
     }
     if (o.logits) {
@@ -690,7 +738,7 @@ int main(int argc, char** argv) try {
     if (argc < 3) {
         std::cerr << "usage: qwen MODEL [--backend cpu|metal|metal-step] [--generate N] "
                      "[--eos ID] [--logits FILE] [--benchmark] [--prefill-chunk N] [--gdn-block] [--gdn-single] "
-                     "[--q8-gemv-packed] [--q8-fused-mlp] [--q8-lm-head-split] [--q8-fast] [--profile-decode stages|ops] TOKEN...\n";
+                     "[--q8-gemv-packed] [--q8-fused-mlp] [--q8-lm-head-split] [--q8-fast] [--decode-batch N] [--profile-decode stages|ops] TOKEN...\n";
         return 2;
     }
     Options options;
@@ -731,6 +779,7 @@ int main(int argc, char** argv) try {
         if (++i >= argc) throw std::runtime_error("missing value for " + std::string(arg));
         if (arg == "--backend") options.backend = argv[i];
         else if (arg == "--generate") options.generate = number(argv[i]);
+        else if (arg == "--decode-batch") options.decode_batch = number(argv[i]);
         else if (arg == "--prefill-chunk") options.prefill_chunk = number(argv[i]);
         else if (arg == "--profile-decode") options.profile_decode = argv[i];
         else if (arg == "--eos") options.eos = number(argv[i]);
@@ -747,6 +796,11 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("decode profiling mode must be stages or ops");
     if (!options.profile_decode.empty() && (!options.benchmark || options.backend == "metal-step"))
         throw std::runtime_error("decode profiling requires --benchmark and the cpu or metal backend");
+    if (!options.decode_batch || options.decode_batch > 8)
+        throw std::runtime_error("decode batch must be between 1 and 8");
+    if (options.decode_batch > 1 &&
+        (options.backend != "metal" || !options.generate || options.logits || !options.profile_decode.empty()))
+        throw std::runtime_error("batched decode requires Metal generation without logits dump or profiling");
     if (options.benchmark && (options.generate < 2 || options.logits))
         throw std::runtime_error("--benchmark requires at least two generated tokens and no logits dump");
     if (options.prompt.size() + size_t(options.generate) > model.c.context)
@@ -776,14 +830,15 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("--gdn-single requires a Metal backend");
     if ((options.block_gdn || options.single_gdn) && options.backend != "cpu" && model.c.linear_kd != 128)
         throw std::runtime_error("Metal Gated DeltaNet block kernel requires 128 key channels");
-    State state(model.c, context, chunk, options.logits != nullptr, options.block_gdn, options.single_gdn);
+    State state(model.c, context, chunk, options.logits != nullptr, options.block_gdn,
+                options.single_gdn, options.decode_batch);
     if (options.backend == "cpu") {
         Cpu backend(model, state.size);
         infer(backend, model, state, options, context);
 #ifdef QWEN_METAL
     } else if (options.backend == "metal" || options.backend == "metal-step") {
         Metal backend(model, state.size, options.backend == "metal-step",
-                      options.q8_gemv_packed, options.q8_fused_mlp, options.q8_lm_head_split, options.q8_fast);
+                      options.q8_gemv_packed, options.q8_fused_mlp, options.q8_lm_head_split, options.q8_fast, options.decode_batch > 1);
         infer(backend, model, state, options, context);
 #endif
     } else {

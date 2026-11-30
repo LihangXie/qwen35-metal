@@ -32,22 +32,79 @@ inline float unpack_q8(device const uchar* w, uint index) {
     return block.scale * float(block.values[index % 32]);
 }
 
+inline uint embed_token(device const float* s, constant Args& a) {
+    return a.groups ? uint(s[a.y]) : a.p;
+}
+
 kernel void embed_bf16(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
                        constant Args& a [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-    s[a.out + i] = unpack_bf16(w + a.w, a.p * a.n + i);
+    s[a.out + i] = unpack_bf16(w + a.w, embed_token(s, a) * a.n + i);
 }
 
 kernel void embed_q8(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
                      constant Args& a [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-    s[a.out + i] = unpack_q8(w + a.w, a.p * a.n + i);
+    s[a.out + i] = unpack_q8(w + a.w, embed_token(s, a) * a.n + i);
 }
 
 kernel void embed_q8_planar(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
                             constant Args& a [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     device const char* values = reinterpret_cast<device const char*>(w + a.w);
     device const float* scales = reinterpret_cast<device const float*>(values + a.aux * a.n);
-    uint index = a.p * a.n + i;
+    uint index = embed_token(s, a) * a.n + i;
     s[a.out + i] = float(values[index]) * scales[index / 32];
+}
+
+struct TokenCandidate {
+    float value;
+    uint token;
+};
+
+inline TokenCandidate best_token(TokenCandidate a, TokenCandidate b) {
+    return b.value > a.value || (b.value == a.value && b.token < a.token) ? b : a;
+}
+
+inline TokenCandidate reduce_tokens(TokenCandidate best, threadgroup TokenCandidate* partial,
+                                    uint lane, uint simd) {
+    for (ushort step = 16; step != 0; step /= 2) {
+        TokenCandidate other{simd_shuffle_down(best.value, step), simd_shuffle_down(best.token, step)};
+        if (lane + step < 32) best = best_token(best, other);
+    }
+    if (lane == 0) partial[simd] = best;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return best_token(best_token(partial[0], partial[1]), best_token(partial[2], partial[3]));
+}
+
+kernel void argmax_tiles(device float* s [[buffer(0)]], constant Args& a [[buffer(2)]],
+                         uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup TokenCandidate partial[4];
+    uint base = group * 1024, end = min(base + 1024, a.n);
+    TokenCandidate best{-INFINITY, 0xffffffff};
+    for (uint i = base + tid; i < end; i += 128)
+        best = best_token(best, {s[a.x + i], i});
+    best = reduce_tokens(best, partial, lane, simd);
+    if (tid == 0) s[a.out + group] = best.token == 0xffffffff ? -1.0f : float(best.token);
+}
+
+kernel void argmax_finish(device float* s [[buffer(0)]], constant Args& a [[buffer(2)]],
+                          uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                          uint simd [[simdgroup_index_in_threadgroup]]) {
+    // std::max_element keeps the first token if its score is NaN.
+    if (isnan(s[a.x])) {
+        if (tid == 0) s[a.out] = 0.0f;
+        return;
+    }
+    threadgroup TokenCandidate partial[4];
+    TokenCandidate best{-INFINITY, 0xffffffff};
+    for (uint i = tid; i < a.n; i += 128) {
+        float selected = s[a.y + i];
+        if (selected >= 0.0f) {
+            uint token = uint(selected);
+            best = best_token(best, {s[a.x + token], token});
+        }
+    }
+    best = reduce_tokens(best, partial, lane, simd);
+    if (tid == 0) s[a.out] = float(best.token);
 }
 
 template <bool quantized>

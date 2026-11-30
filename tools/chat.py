@@ -21,7 +21,10 @@ def main():
     parser.add_argument("--q8-fused-mlp", action="store_true")
     parser.add_argument("--q8-lm-head-split", action="store_true")
     parser.add_argument("--q8-fast", action="store_true")
+    parser.add_argument("--decode-batch", type=int, choices=range(1, 9), default=1)
     args = parser.parse_args()
+    if args.decode_batch > 1 and args.backend != "metal":
+        parser.error("--decode-batch greater than 1 requires the metal backend")
     if args.gdn_block and args.prefill_chunk == 1:
         parser.error("--gdn-block requires --prefill-chunk greater than 1")
 
@@ -37,7 +40,7 @@ def main():
     binary = args.binary or Path("build/qwen" if args.backend == "cpu" else "build/qwen-metal")
     cmd = [str(binary.resolve()), str(args.model), "--backend", args.backend,
            "--prefill-chunk", str(args.prefill_chunk), "--generate", str(args.steps),
-           "--eos", str(tokenizer.eos_token_id), *map(str, tokens)]
+           "--decode-batch", str(args.decode_batch), "--eos", str(tokenizer.eos_token_id), *map(str, tokens)]
     if args.gdn_block:
         cmd.append("--gdn-block")
     if args.gdn_single:

@@ -80,16 +80,18 @@ def run(binary, backend, packed, prompt, dump, chunk, block_gdn, extra_flags=())
     return np.fromfile(dump, dtype="<f4").reshape(len(prompt), -1)
 
 
-def generate(binary, backend, packed, prompt, chunk, block_gdn, extra_flags=()):
+def generate(binary, backend, packed, prompt, chunk, block_gdn, extra_flags=(), count=4, decode_batch=1):
     cmd = [str(binary.resolve()), str(packed), "--backend", backend,
-           "--prefill-chunk", str(chunk), "--benchmark", "--generate", "4", *map(str, prompt)]
+           "--prefill-chunk", str(chunk), "--benchmark", "--generate", str(count), *map(str, prompt)]
+    if decode_batch > 1:
+        cmd += ["--decode-batch", str(decode_batch)]
     if block_gdn:
         cmd.append("--gdn-block")
     cmd.extend(extra_flags)
     output = subprocess.check_output(cmd, text=True)
     tokens = [int(line) for line in output.splitlines()]
-    if len(tokens) != 4:
-        raise ValueError("expected four generated tokens")
+    if len(tokens) != count:
+        raise ValueError(f"expected {count} generated tokens")
     return tokens
 
 
@@ -122,6 +124,7 @@ def main():
     parser.add_argument("--q8-fused-mlp", action="store_true")
     parser.add_argument("--q8-lm-head-split", action="store_true")
     parser.add_argument("--q8-fast", action="store_true")
+    parser.add_argument("--decode-batch", type=int, choices=range(1, 9), default=1)
     args = parser.parse_args()
     q8_options = (
         ("--q8-gemv-packed", args.q8_gemv_packed),
@@ -134,7 +137,9 @@ def main():
         extra_flags.append("--q8-fast")
     if args.gdn_single:
         extra_flags.append("--gdn-single")
-    backends = args.backend or (["metal"] if extra_flags else ["cpu"])
+    backends = args.backend or (["metal"] if extra_flags or args.decode_batch > 1 else ["cpu"])
+    if args.decode_batch > 1 and any(b != "metal" for b in backends):
+        parser.error("--decode-batch greater than 1 requires the metal backend")
     if extra_flags and any(b not in ("metal", "metal-step") for b in backends):
         parser.error("Metal kernel options require a Metal backend")
     if q8_flags and not args.q8:
@@ -185,6 +190,14 @@ def main():
                                                 args.prefill_chunk, args.gdn_block)
                         np.testing.assert_array_equal(greedy, expected_ids)
                         print(f"{check} {variant} generated tokens: 4/4 match", flush=True)
+                    if args.decode_batch > 1:
+                        count = args.decode_batch + 3
+                        greedy = generate(args.binary, backend, packed, args.tokens, args.prefill_chunk,
+                                          args.gdn_block, extra_flags, count=count, decode_batch=args.decode_batch)
+                        expected_ids = generate(args.binary, backend, packed, args.tokens, args.prefill_chunk,
+                                                args.gdn_block, extra_flags, count=count)
+                        np.testing.assert_array_equal(greedy, expected_ids)
+                        print(f"{check} batched decode generated tokens: {count}/{count} match", flush=True)
                     if args.prefill_chunk > 1:
                         baseline_chunk = args.prefill_chunk if args.gdn_block else 1
                         baseline = run(args.binary, backend, packed, args.tokens, dump, baseline_chunk, False)

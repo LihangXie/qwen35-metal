@@ -127,6 +127,10 @@ Metal Q8 可用 `--q8-fused-mlp` 将 gate 投影、up 投影和 SwiGLU 合为一
 
 连续 Q8 权重的大矩阵路径使用 MLX `qmv_fast` 的线程分工。每个 SIMD group 负责四行点积，每个 threadgroup 共处理八行。实机生成速度待测。[源码依据与验证](docs/optimization-log/014-metal-mlx-q8-gemv.md)
 
+### 批量提交 greedy decode
+
+Metal 可用 `--decode-batch 4` 将后续最多四步 greedy generation 编入一次提交。首 token 单独交付，后续按批返回。性能仍需实机验证。[设计与计时口径](docs/optimization-log/015-metal-decode-batch.md)
+
 ## 优化日志
 
 [按步骤阅读实现、数值验收和性能增量](docs/optimization-log/README.md)。

@@ -47,9 +47,11 @@ def load_requests(dataset, checkpoint, question_ids=IDS):
 
 
 def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode,
-                q8_gemv_packed=False, q8_fused_mlp=False, q8_lm_head_split=False, gdn_single=False, q8_fast=False):
+                q8_gemv_packed=False, q8_fused_mlp=False, q8_lm_head_split=False, gdn_single=False, q8_fast=False, decode_batch=1):
     cmd = [str(binary.resolve()), str(model), "--backend", backend, "--benchmark",
            "--prefill-chunk", str(chunk), "--generate", str(OUTPUT_TOKENS), *map(str, ids)]
+    if decode_batch > 1:
+        cmd += ["--decode-batch", str(decode_batch)]
     if block_gdn:
         cmd.append("--gdn-block")
     if gdn_single:
@@ -78,7 +80,7 @@ def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode,
     if len(tokens) != OUTPUT_TOKENS or len(marks) != OUTPUT_TOKENS:
         raise ValueError("engine did not generate the fixed number of tokens")
     gaps = [end - begin for begin, end in zip(marks, marks[1:])]
-    if marks[0] <= 0 or any(gap <= 0 for gap in gaps):
+    if marks[0] <= 0 or marks[-1] <= marks[0] or any(gap < 0 or (gap == 0 and decode_batch == 1) for gap in gaps):
         raise ValueError("invalid time measurements")
     if profile_mode:
         profile_line = next((line[8:] for line in result.stderr.splitlines() if line.startswith("PROFILE ")), None)
@@ -156,7 +158,10 @@ def main():
     parser.add_argument("--q8-fused-mlp", action="store_true")
     parser.add_argument("--q8-lm-head-split", action="store_true")
     parser.add_argument("--q8-fast", action="store_true")
+    parser.add_argument("--decode-batch", type=int, choices=range(1, 9), default=1)
     args = parser.parse_args()
+    if args.decode_batch > 1 and (args.backend != "metal" or args.profile_decode):
+        parser.error("--decode-batch greater than 1 requires metal without per-token profiling")
     if args.gdn_block and args.prefill_chunk == 1:
         parser.error("--gdn-block requires --prefill-chunk greater than 1")
     if args.gdn_single and args.backend == "cpu":
@@ -182,7 +187,7 @@ def main():
             for question_id, category, ids in requests:
                 row = run_request(args.binary, model, args.backend, ids, args.prefill_chunk,
                                   args.gdn_block, args.profile_decode, args.q8_gemv_packed,
-                                  args.q8_fused_mlp, args.q8_lm_head_split, args.gdn_single, args.q8_fast)
+                                  args.q8_fused_mlp, args.q8_lm_head_split, args.gdn_single, args.q8_fast, args.decode_batch)
                 row.update(question_id=question_id, category=category, trial=trial + 1)
                 rows.append(row)
                 print(f"{model.stem} {len(rows)}/{len(requests) * args.repeat}: "
@@ -197,7 +202,8 @@ def main():
                   profile_decode=args.profile_decode, q8_gemv_packed=args.q8_gemv_packed,
                   q8_fused_mlp=args.q8_fused_mlp, q8_lm_head_split=args.q8_lm_head_split,
                   backend=args.backend, prefill_chunk=args.prefill_chunk, gdn_block=args.gdn_block,
-                  gdn_single=args.gdn_single, q8_fast=args.q8_fast, repeat=args.repeat, platform=platform.platform(), groups=groups)
+                  gdn_single=args.gdn_single, q8_fast=args.q8_fast,
+                  decode_batch=args.decode_batch, repeat=args.repeat, platform=platform.platform(), groups=groups)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     print(args.output)
