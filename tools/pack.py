@@ -6,6 +6,7 @@ import math
 import mmap
 import os
 from pathlib import Path
+from itertools import islice
 import struct
 import tempfile
 
@@ -50,14 +51,28 @@ def tensor_layout(config):
     yield prefix + ".norm.weight", (d,)
 
 
-def quantize(out, raw, start, length, planar):
+def packed_layout(config, joined=False):
+    tensors = iter(tensor_layout(config))
+    for name, shape in tensors:
+        followers = 0
+        if joined:
+            if name.endswith(".self_attn.q_proj.weight"):
+                followers = 2
+            elif name.endswith(".linear_attn.in_proj_qkv.weight"):
+                followers = 3
+            elif name.endswith(".mlp.gate_proj.weight"):
+                followers = 1
+        yield [(name, shape), *islice(tensors, followers)]
+
+
+def quantize(out, raw, start, length, planar, plane_elements=0, first=0):
     import numpy as np
 
     # A block stores one little-endian FP32 scale followed by 32 signed bytes.
     dtype = np.dtype([("scale", "<f4"), ("values", "i1", (32,))])
     chunk = 1 << 21
     base = out.tell()
-    elements = length // 2
+    elements = plane_elements or length // 2
     for offset in range(0, length, chunk):
         size = min(chunk, length - offset)
         bits = np.frombuffer(raw, dtype="<u2", count=size // 2, offset=start + offset)
@@ -68,9 +83,9 @@ def quantize(out, raw, start, length, planar):
         divisor = np.where(scale == 0, np.float32(1), scale)
         blocks["values"] = np.clip(np.rint(values / divisor[:, None]), -127, 127)
         if planar:
-            out.seek(base + offset // 2)
+            out.seek(base + first + offset // 2)
             out.write(blocks["values"].tobytes())
-            out.seek(base + elements + offset // 16)
+            out.seek(base + elements + first // 8 + offset // 16)
             out.write(blocks["scale"].tobytes())
         else:
             out.write(blocks.tobytes())
@@ -115,7 +130,9 @@ def quantize_group64(out, raw, start, length, bits):
         out.write(scale.astype("<f4", copy=False).tobytes())
 
 
-def pack(directory, output, weight_format):
+def pack(directory, output, weight_format, joined=False):
+    if joined and weight_format != 2:
+        raise ValueError("joined weights require planar Q8")
     config = json.loads((directory / "config.json").read_text())
     c = text_config(config)
     rope = c["rope_parameters"]
@@ -135,7 +152,8 @@ def pack(directory, output, weight_format):
         "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim",
         "linear_value_head_dim", "linear_conv_kernel_dim")]
     full_mask = sum(1 << i for i, kind in enumerate(layers) if kind == "full_attention")
-    header = struct.pack("<8s16I2f16x", b"QW35TX01", *dims, weight_format, rotary, *linear, full_mask,
+    magic = b"QW35TX02" if joined else b"QW35TX01"
+    header = struct.pack("<8s16I2f16x", magic, *dims, weight_format, rotary, *linear, full_mask,
                          c["rms_norm_eps"], rope["rope_theta"])
     index = directory / "model.safetensors.index.json"
     if index.exists():
@@ -180,7 +198,7 @@ def pack(directory, output, weight_format):
             with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as out:
                 temporary = Path(out.name)
                 out.write(header)
-                for name, shape in tensor_layout(config):
+                def span(name, shape):
                     entry = metadata[name]
                     start, end = entry["data_offsets"]
                     elements = math.prod(shape)
@@ -191,7 +209,24 @@ def pack(directory, output, weight_format):
                             or tuple(entry["shape"]) != shape or end - start != element_size * elements
                             or start < 0 or base + end > len(raw)):
                         raise ValueError(f"invalid tensor {name}")
+                    return start, end, elements, dtype
+
+                for group in packed_layout(config, joined):
                     out.write(bytes(-out.tell() % 16))
+                    if len(group) > 1:
+                        plane = sum(math.prod(shape) for _, shape in group)
+                        origin, first = out.tell(), 0
+                        for name, shape in group:
+                            start, end, elements, _ = span(name, shape)
+                            if shape[1] % 32:
+                                raise ValueError("Q8 requires columns divisible by 32")
+                            out.seek(origin)
+                            quantize(out, raw, base + start, end - start, True, plane, first)
+                            first += elements
+                        continue
+                    name, shape = group[0]
+                    start, end, elements, dtype = span(name, shape)
+                    fp32 = len(shape) != 2
                     if fp32 and dtype == "BF16":
                         for i in range(0, elements, 65536):
                             count = min(65536, elements - i)
@@ -221,10 +256,11 @@ if __name__ == "__main__":
     precision = parser.add_mutually_exclusive_group()
     precision.add_argument("--q8", action="store_true")
     precision.add_argument("--q8-planar", action="store_true")
+    precision.add_argument("--q8-planar-joined", action="store_true")
     precision.add_argument("--int4", action="store_true")
     parser.add_argument("--head-bits", type=int, choices=(4, 6, 8), default=4)
     args = parser.parse_args()
     if not args.int4 and args.head_bits != 4:
         parser.error("--head-bits requires --int4")
-    weight_format = int4_weight_format(args.head_bits) if args.int4 else 2 if args.q8_planar else int(args.q8)
-    pack(args.checkpoint, args.output, weight_format)
+    weight_format = int4_weight_format(args.head_bits) if args.int4 else 2 if args.q8_planar or args.q8_planar_joined else int(args.q8)
+    pack(args.checkpoint, args.output, weight_format, args.q8_planar_joined)

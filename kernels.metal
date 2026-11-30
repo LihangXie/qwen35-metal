@@ -4,6 +4,7 @@ using namespace metal;
 struct Args {
     uint out, x, y, w, n, count, p, groups, stride, aux, tokens;
     float eps;
+    uint scale_offset, scratch0, scratch1, scratch2;
 };
 
 inline float unpack_fp32(device const uchar* w, uint index) {
@@ -319,7 +320,8 @@ kernel void matvec_q8_planar(device float* s [[buffer(0)]], device const uchar* 
     uint row = group * 2, next_row = min(row + 1, a.count - 1);
     uint blocks_per_row = a.n / 32;
     device const uchar* weights = w + a.w;
-    device const float* scales = reinterpret_cast<device const float*>(weights + a.count * a.n);
+    device const float* scales = reinterpret_cast<device const float*>(a.scale_offset
+        ? w + a.scale_offset : weights + a.count * a.n);
     device const uint2* first = reinterpret_cast<device const uint2*>(weights + row * a.n);
     device const uint2* second = reinterpret_cast<device const uint2*>(weights + next_row * a.n);
     device const packed_float4* input = reinterpret_cast<device const packed_float4*>(s + a.x);
@@ -352,7 +354,8 @@ kernel void matvec_q8_planar_simd(device float* s [[buffer(0)]], device const uc
     if (first_row >= a.count) return;
 
     device const uchar* matrix = w + a.w;
-    device const float* scales = reinterpret_cast<device const float*>(matrix + a.count * a.n);
+    device const float* scales = reinterpret_cast<device const float*>(a.scale_offset
+        ? w + a.scale_offset : matrix + a.count * a.n);
     device const packed_float4* input = reinterpret_cast<device const packed_float4*>(s + a.x);
     uint vectors_per_row = a.n / 8, blocks_per_row = a.n / 32;
     uint rows = min(4u, a.count - first_row);

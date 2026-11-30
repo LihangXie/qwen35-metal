@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <span>
@@ -20,6 +21,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 using U = uint32_t;
@@ -84,10 +86,15 @@ struct Model {
     Config c{};
     U embedding, norm;
     std::vector<Layer> layers;
+    std::vector<std::pair<U, U>> planar_slices;
+    bool joined_q8 = false;
 
     explicit Model(const char* path) : file(path) {
-        if (file.size < 96 || file.size > UINT32_MAX || std::memcmp(file.data, "QW35TX01", 8))
-            throw std::runtime_error("expected a QW35TX01 text weight file");
+        if (file.size < 96 || file.size > UINT32_MAX)
+            throw std::runtime_error("invalid text weight file size");
+        joined_q8 = std::memcmp(file.data, "QW35TX02", 8) == 0;
+        if (!joined_q8 && std::memcmp(file.data, "QW35TX01", 8))
+            throw std::runtime_error("expected a QW35TX01 or QW35TX02 text weight file");
         std::memcpy(&c, file.data + 8, sizeof(c));
         if (!c.dim || c.dim > 4096 || !c.ff || c.ff > 16384 ||
             !c.layers || c.layers > 32 || !c.heads || c.heads > 32 ||
@@ -96,7 +103,8 @@ struct Model {
             !c.linear_kh || !c.linear_vh || c.linear_vh > 32 || c.linear_vh % c.linear_kh ||
             !c.linear_kd || c.linear_kd > 256 || !c.linear_vd || c.linear_vd > 256 ||
             !c.conv || c.conv > 32 || !c.vocab || c.vocab > 300000 || !c.context ||
-            c.context > 262144 || c.weight_format > WeightFormat::Int4Head8 || !std::isfinite(c.eps) ||
+            c.context > 262144 || c.weight_format > WeightFormat::Int4Head8 ||
+            (joined_q8 && !c.planar_q8()) || !std::isfinite(c.eps) ||
             !std::isfinite(c.theta) || c.eps <= 0 || c.theta <= 0)
             throw std::runtime_error("invalid model configuration");
 
@@ -114,22 +122,33 @@ struct Model {
             if (offset > file.size) throw std::runtime_error("truncated model");
             return static_cast<U>(start);
         };
+        auto projections = [&](std::initializer_list<std::pair<U*, U>> parts) {
+            if (!joined_q8) {
+                for (auto [destination, rows] : parts) *destination = tensor(rows, c.dim);
+                return;
+            }
+            U total_rows = 0;
+            for (auto part : parts) total_rows += part.second;
+            U base = tensor(total_rows, c.dim);
+            U first = 0;
+            for (auto [destination, rows] : parts) {
+                *destination = base + first;
+                planar_slices.emplace_back(*destination, base + total_rows * c.dim + first / 8);
+                first += rows * c.dim;
+            }
+        };
         embedding = tensor(c.vocab, c.dim, true, 2, true);
         for (U i = 0; i < c.layers; ++i) {
             Layer l{};
             l.input = tensor(1, c.dim, false, 4);
             if (c.full(i)) {
-                l.q = tensor(2 * c.qdim(), c.dim);
-                l.k = tensor(c.kvdim(), c.dim);
-                l.v = tensor(c.kvdim(), c.dim);
+                projections({{&l.q, 2 * c.qdim()}, {&l.k, c.kvdim()}, {&l.v, c.kvdim()}});
                 l.qnorm = tensor(1, c.head, false, 4);
                 l.knorm = tensor(1, c.head, false, 4);
                 l.o = tensor(c.dim, c.qdim());
             } else {
-                l.mixed = tensor(c.mixed(), c.dim);
-                l.z = tensor(c.linear_v(), c.dim);
-                l.beta = tensor(c.linear_vh, c.dim);
-                l.decay = tensor(c.linear_vh, c.dim);
+                projections({{&l.mixed, c.mixed()}, {&l.z, c.linear_v()},
+                             {&l.beta, c.linear_vh}, {&l.decay, c.linear_vh}});
                 l.conv = tensor(c.mixed(), c.conv, false, 4);
                 l.dt = tensor(1, c.linear_vh, false, 4);
                 l.log_a = tensor(1, c.linear_vh, false, 4);
@@ -137,13 +156,18 @@ struct Model {
                 l.o = tensor(c.dim, c.linear_v());
             }
             l.post = tensor(1, c.dim, false, 4);
-            l.gate = tensor(c.ff, c.dim);
-            l.up = tensor(c.ff, c.dim);
+            projections({{&l.gate, c.ff}, {&l.up, c.ff}});
             l.down = tensor(c.dim, c.ff);
             layers.push_back(l);
         }
         norm = tensor(1, c.dim, false, 4);
         if (offset != file.size) throw std::runtime_error("unexpected trailing model data");
+    }
+
+    U scale_offset(U weights) const {
+        auto it = std::lower_bound(planar_slices.begin(), planar_slices.end(), weights,
+                                   [](const auto& slice, U offset) { return slice.first < offset; });
+        return it != planar_slices.end() && it->first == weights ? it->second : 0;
     }
 };
 
@@ -237,8 +261,9 @@ struct Args {
     U out = 0, x = 0, y = 0, w = 0, n = 0, count = 0, p = 0, groups = 0, stride = 0;
     U aux = 0, tokens = 0;
     float eps = 0;
+    U scale_offset = 0, scratch0 = 0, scratch1 = 0, scratch2 = 0;
 };
-static_assert(sizeof(Args) == 48);
+static_assert(sizeof(Args) == 64);
 
 static float bf16(const uint8_t* weights, size_t index) {
     uint16_t bits;
@@ -301,8 +326,10 @@ struct Cpu {
             size_t rows = op == Op::Embed ? a.aux : count;
             if (model.c.int4())
                 return group64_weight(w, i, rows * a.n, model.c.group64_bits(a.w == model.embedding));
-            if (model.c.planar_q8())
-                return fp32(w + rows * a.n, i / 32) * std::bit_cast<int8_t>(w[i]);
+            if (model.c.planar_q8()) {
+                const auto* scales = a.scale_offset ? model.file.data + a.scale_offset : w + rows * a.n;
+                return fp32(scales, i / 32) * std::bit_cast<int8_t>(w[i]);
+            }
             const auto* block = w + 36 * (i / 32);
             float scale;
             std::memcpy(&scale, block, 4);
@@ -495,10 +522,10 @@ struct State {
         };
         auto rows = [&](U width) { return alloc(size_t(width) * chunk); };
         x = rows(c.dim); norm = rows(c.dim);
-        q = rows(c.qdim()); k = rows(c.kvdim()); v = rows(c.kvdim());
+        q = rows(c.qdim()); packed_q = rows(2 * c.qdim()); k = rows(c.kvdim()); v = rows(c.kvdim());
         att = rows(std::max(c.qdim(), c.linear_v())); delta = rows(c.dim);
         gate = rows(c.ff); up = rows(c.ff);
-        packed_q = rows(2 * c.qdim()); attention_gate = rows(c.qdim());
+        attention_gate = rows(c.qdim());
         mixed = rows(c.mixed()); z = rows(c.linear_v());
         beta = rows(c.linear_vh); decay = rows(c.linear_vh); delta_gate = alloc(size_t(2) * c.linear_vh * (block_gdn ? chunk : 1));
         size_t rope_slots = size_t(std::max(chunk, decode_batch)) * (c.rotary / 2);
@@ -559,8 +586,10 @@ struct State {
                 U pos, U context, bool output, bool dump, U gpu_token = 0, U rope_slot = 0) const {
         const auto& c = model.c;
         U count = static_cast<U>(tokens.size()), half = c.rotary / 2;
-        auto mv = [&](U out, U in, U w, U rows, U cols, bool finish_group = true) {
-            b.run(Op::Matvec, {.out=out, .x=in, .w=w, .n=cols}, rows, finish_group);
+        bool joined = model.joined_q8 && b.q8_fast && count == 1;
+        auto mv = [&](U out, U in, U w, U rows, U cols, bool finish_group = true, bool whole_plane = false) {
+            U scales = model.joined_q8 && !whole_plane ? model.scale_offset(w) : 0;
+            b.run(Op::Matvec, {.out=out, .x=in, .w=w, .n=cols, .scale_offset=scales}, rows, finish_group);
         };
         auto project = [&](U out, U in, U w, U rows, U cols, bool finish_group = true) {
             if (count == 1) mv(out, in, w, rows, cols, finish_group);
@@ -584,18 +613,16 @@ struct State {
             rms(norm, x, l.input, count, c.dim);
             if (c.full(i)) {
                 // The three projections only read norm and write disjoint slices.
-                project(packed_q, norm, l.q, 2 * c.qdim(), c.dim, false);
-                if (b.q8_fast) {
+                if (joined) {
+                    mv(packed_q, norm, l.q, 2 * (c.qdim() + c.kvdim()), c.dim, true, true);
+                } else {
+                    project(packed_q, norm, l.q, 2 * c.qdim(), c.dim, false);
                     project(k, norm, l.k, c.kvdim(), c.dim, false);
                     project(v, norm, l.v, c.kvdim(), c.dim);
                 }
                 b.run(Op::Copy, {.out=q, .x=packed_q, .n=c.head, .stride=2 * c.head}, count * c.qdim());
                 b.run(Op::Copy, {.out=attention_gate, .x=packed_q + c.head, .n=c.head,
                                  .stride=2 * c.head}, count * c.qdim());
-                if (!b.q8_fast) {
-                    project(k, norm, l.k, c.kvdim(), c.dim);
-                    project(v, norm, l.v, c.kvdim(), c.dim);
-                }
                 rms(q, q, l.qnorm, count * c.heads, c.head);
                 rms(k, k, l.knorm, count * c.kv_heads, c.head);
                 for (U t = 0; t < count; ++t) {
@@ -622,10 +649,14 @@ struct State {
                 b.run(Op::SigmoidGate, {.out=att, .x=attention_gate}, count * c.qdim());
                 project(delta, att, l.o, c.dim, c.qdim());
             } else {
-                project(mixed, norm, l.mixed, c.mixed(), c.dim, false);
-                project(z, norm, l.z, c.linear_v(), c.dim, false);
-                project(beta, norm, l.beta, c.linear_vh, c.dim, false);
-                project(decay, norm, l.decay, c.linear_vh, c.dim);
+                if (joined) {
+                    mv(mixed, norm, l.mixed, c.mixed() + c.linear_v() + 2 * c.linear_vh, c.dim, true, true);
+                } else {
+                    project(mixed, norm, l.mixed, c.mixed(), c.dim, false);
+                    project(z, norm, l.z, c.linear_v(), c.dim, false);
+                    project(beta, norm, l.beta, c.linear_vh, c.dim, false);
+                    project(decay, norm, l.decay, c.linear_vh, c.dim);
+                }
                 U conv_history = history + linear_index * c.mixed() * c.conv;
                 U state = recurrent + linear_index * c.linear_v() * c.linear_kd;
                 if (block_gdn && count > 1) {
@@ -664,8 +695,11 @@ struct State {
             if (b.q8_fused_mlp && count == 1) {
                 b.run(Op::FusedMlp, {.out=gate, .x=norm, .w=l.gate, .n=c.dim, .aux=l.up}, c.ff);
             } else {
-                project(gate, norm, l.gate, c.ff, c.dim, false);
-                project(up, norm, l.up, c.ff, c.dim);
+                if (joined) mv(gate, norm, l.gate, 2 * c.ff, c.dim, true, true);
+                else {
+                    project(gate, norm, l.gate, c.ff, c.dim, false);
+                    project(up, norm, l.up, c.ff, c.dim);
+                }
                 b.run(Op::SwiGLU, {.out=gate, .x=up}, count * c.ff);
             }
             project(delta, gate, l.down, c.dim, c.ff);

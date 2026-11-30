@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from transformers import Qwen3_5TextConfig, Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration
 
-from pack import group64_bits, int4_weight_format, pack, tensor_layout
+from pack import group64_bits, int4_weight_format, pack, packed_layout
 
 
 def fixture(path, int4=False):
@@ -65,8 +65,27 @@ def reference(checkpoint, packed, prompt, weight_format):
         offset = 96
         weights = model.state_dict()
         with packed.open("rb") as stream, torch.no_grad():
-            for name, shape in tensor_layout(config):
+            joined = stream.read(8) == b"QW35TX02"
+            for group in packed_layout(config, joined):
                 offset += -offset % 16
+                if weight_format == 2 and len(group[0][1]) == 2:
+                    elements = sum(math.prod(shape) for _, shape in group)
+                    first_block = 0
+                    for name, shape in group:
+                        blocks = math.prod(shape) // 32
+                        for start in range(0, blocks, 65536):
+                            count = min(65536, blocks - start)
+                            first = first_block + start
+                            stream.seek(offset + first * 32)
+                            quants = np.frombuffer(stream.read(count * 32), dtype="i1").reshape(-1, 32)
+                            stream.seek(offset + elements + first * 4)
+                            scales = np.frombuffer(stream.read(count * 4), dtype="<f4")
+                            values = (scales[:, None] * quants).reshape(-1)
+                            weights[name].view(-1)[start * 32:(start + count) * 32].copy_(torch.from_numpy(values))
+                        first_block += blocks
+                    offset += elements // 32 * 36
+                    continue
+                name, shape = group[0]
                 if len(shape) != 2:
                     offset += math.prod(shape) * 4
                     continue
@@ -84,14 +103,8 @@ def reference(checkpoint, packed, prompt, weight_format):
                 dtype = np.dtype([("scale", "<f4"), ("values", "i1", (32,))])
                 for start in range(0, blocks, 65536):
                     count = min(65536, blocks - start)
-                    if weight_format == 2:
-                        stream.seek(offset + start * 32)
-                        quants = np.frombuffer(stream.read(count * 32), dtype="i1").reshape(-1, 32)
-                        stream.seek(offset + blocks * 32 + start * 4)
-                        scales = np.frombuffer(stream.read(count * 4), dtype="<f4")
-                    else:
-                        data = np.frombuffer(stream.read(count * 36), dtype=dtype)
-                        quants, scales = data["values"], data["scale"]
+                    data = np.frombuffer(stream.read(count * 36), dtype=dtype)
+                    quants, scales = data["values"], data["scale"]
                     values = (scales[:, None] * quants).reshape(-1)
                     weights[name].view(-1)[start * 32:(start + count) * 32].copy_(torch.from_numpy(values))
                 offset += blocks * 36
@@ -154,6 +167,7 @@ def main():
     precision = parser.add_mutually_exclusive_group()
     precision.add_argument("--q8", action="store_true", help="check Q8 only")
     precision.add_argument("--q8-planar", action="store_true", help="check planar Q8 only")
+    precision.add_argument("--q8-planar-joined", action="store_true", help="check joined planar Q8 projections")
     precision.add_argument("--int4", action="store_true", help="check INT4 model weights")
     parser.add_argument("--head-bits", type=int, choices=(4, 6, 8), default=4)
     precision.add_argument("--both", action="store_true", help="check BF16 and Q8")
@@ -168,6 +182,8 @@ def main():
     parser.add_argument("--gpu-sampling", action="store_true", help="verify GPU greedy and seeded Top-K sampling")
     parser.add_argument("--bf16-gemv", action="store_true")
     args = parser.parse_args()
+    if args.q8_planar_joined:
+        args.q8_planar = True
     if not args.int4 and args.head_bits != 4:
         parser.error("--head-bits requires --int4")
     if args.bf16_gemv and (args.q8 or args.q8_planar or args.int4 or args.both):
@@ -213,9 +229,11 @@ def main():
         selected = int4_weight_format(args.head_bits) if args.int4 else 2 if args.q8_planar else int(args.q8)
         for weight_format in ([0, 1] if args.both else [selected]):
             label = f"INT4-head{args.head_bits}" if args.int4 else ("BF16", "Q8", "Q8-planar")[weight_format]
+            if args.q8_planar_joined:
+                label = "Q8-planar-joined"
             packed = packed_dir / f"qwen35-{label.lower()}.bin"
             print(f"Checking {label}", flush=True)
-            pack(checkpoint, packed, weight_format)
+            pack(checkpoint, packed, weight_format, args.q8_planar_joined)
             expected = reference(checkpoint, packed, args.tokens, weight_format) if weight_format else original
             if weight_format:
                 delta = np.abs(expected - original)
