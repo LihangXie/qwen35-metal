@@ -151,6 +151,22 @@ Metal 可用 `--decode-batch 4` 将后续最多四步 greedy generation 编入�
 
 引擎、`tools/chat.py` 和 `tools/benchmark.py` 可传 `--gpu-top-k 1`，在 GPU 上执行 greedy argmax。设为 `2` 至 `32` 时，在精确 Top-K 内按温度 1 的 softmax 分布采样，可用 `--seed N` 重放同一输入的采样序列。LM Head 和规约共用原有提交，CPU 每个 token 只读取 4 字节 ID。默认模式沿用 CPU greedy，可用于验证。启用 GPU 采样的 benchmark 中，`prefill_to_logits_ms` 的结束标记还包含首 token 的 GPU 规约。
 
+### Joined Q8 与低开销 Decode
+
+`tools/pack.py CHECKPOINT OUTPUT --q8-planar-joined` 将 QKV、GDN 输入投影及 Gate/Up 分别拼为三类连续矩阵。Metal `--q8-fast` 使用合并投影。CPU 和旧权重保留原来的独立投影路径。
+
+`--fuse-decode` 为 planar Q8 启用剩余算子融合。Residual Add 与 RMSNorm 合并，GDN 卷积归一化和门控递推合并为两个 dispatch。Full Attention 在上下文不超过 512 token 时用两个 dispatch 完成 QK-Norm、RoPE、KV 写入、注意力和输出门控，更长上下文走原路径。
+
+`--decode-async --gpu-top-k 1` 使用两个 command buffer 重叠当前步 GPU 执行与下一步 CPU 编码，保持逐 token 交付和 EOS 语义。
+
+| 固定 24 题 Q8 | Decode（tok/s） | TPOT（ms） | TTFT p50（ms） |
+|---|---:|---:|---:|
+| SIMD RMSNorm | 75.05 | 13.32 | 330.85 |
+| float4 RMSNorm + GPU greedy | 84.84 | 11.79 | 299.16 |
+| Joined Q8 + 算子融合 + 异步 | 待测 | 待测 | 待测 |
+
+[复现命令](BENCHMARK.md#joined-q8-融合与异步提交)
+
 ## 优化日志
 
 [按步骤阅读实现、数值验收和性能增量](docs/optimization-log/README.md)。

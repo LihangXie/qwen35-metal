@@ -119,3 +119,21 @@ QWEN_PYTHON="$HOME/project/macOcr/vllm-mlx/.venv/bin/python" sh tools/decode_bre
 `budget-detail` 合并连续同类 dispatch。桶内短空档计入该桶。`budget-kernels` 为每个 dispatch 建一个计时 pass，`ops` 中记录各 kernel 名称的累计 pass 时间。这会改变原命令流的重叠和 encoder 切换成本，因此 `between_pass_ms` 是采样运行里的未覆盖时间。判断原版的真实 kernel Gap 时，在原版命令流的 GPU 时间线上把同一 command buffer 内各 kernel 的 GPU 执行区间取并集，再从该 command buffer 的 GPU span 中扣除。如果 trace 只有 encoder 边界，只能得到 encoder 级 Gap。定位热点时一并看脚本输出的 `gpu_delta_vs_baseline_ms`。
 
 [Apple GPU 时间线及重叠](https://developer.apple.com/documentation/xcode/analyzing-apple-gpu-performance-using-a-visual-timeline)
+
+## Joined Q8 融合与异步提交
+
+基线 `d8dae98` 在固定 24 题、每题输出 16 token 时达到 84.84 tok/s，TPOT 11.7866 ms，GPU span 11.3868 ms，GPU span 外的墙钟时间约 0.3999 ms/token。Decode 每步 473 个 dispatch，一个 command buffer，一次等待。基线编码及提交耗时为 0.1130 ms/token。
+
+```sh
+p="$HOME/project/macOcr/vllm-mlx/.venv/bin/python"
+"$p" tools/verify.py --checkpoint weights/hf35 --binary build/qwen-metal \
+  --backend metal --q8-planar-joined --q8-fast --fuse-decode --decode-async \
+  --packed-dir weights --tokens 248045 872 198 9707 11 12345 248046 198 248045 77091 198 &&
+"$p" tools/benchmark.py --model weights/qwen35-q8-planar-joined.bin \
+  --q8-fast --fuse-decode --gpu-top-k 1 --decode-async --runtime-stats \
+  --output build/q8-joined-fused-async.json
+```
+
+静态计算中，同输入投影减少 90 次 dispatch，ResidualNorm 减少 48 次，GDN 减少 36 次，短上下文 Full Attention 减少 60 次。固定题集范围内预计总数从 473 降至 239，需用 runtime stats 核对。异步路径会提前生成 decode 位置的 RoPE 表，避免 GPU 执行时 CPU 写共享 scratch。保持每步一次提交和一次完成等待，单独记录 GPU span、编码时间和墙钟时间。等待指标只统计真正等待的时长，采样口径和串行版本的重叠区间不同。
+
+[SIMD RMSNorm 基准](benchmarks/results/q8-rmsnorm-simd.json) · [float4 + GPU greedy 基准](benchmarks/results/q8-gpu-sampling.json)

@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--gpu-top-k", type=int, choices=range(1, 33), default=0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--fuse-decode", action="store_true")
+    parser.add_argument("--decode-async", action="store_true")
     parser.add_argument("--bf16-gemv", action="store_true")
     args = parser.parse_args()
     if args.decode_batch > 1 and args.backend != "metal":
@@ -33,6 +34,8 @@ def main():
         parser.error("--gpu-top-k requires the metal backend")
     if args.fuse_decode and args.backend == "cpu":
         parser.error("--fuse-decode requires a Metal backend")
+    if args.decode_async and (not args.gpu_top_k or args.decode_batch != 1):
+        parser.error("--decode-async requires --gpu-top-k with single-token decode")
     if not 0 <= args.seed <= 0xffffffff:
         parser.error("--seed must be a 32-bit unsigned integer")
     if args.gdn_block and args.prefill_chunk == 1:
@@ -67,6 +70,8 @@ def main():
         cmd += ["--gpu-top-k", str(args.gpu_top_k), "--seed", str(args.seed)]
     if args.fuse_decode:
         cmd.append("--fuse-decode")
+    if args.decode_async:
+        cmd.append("--decode-async")
     ids = [int(line) for line in subprocess.check_output(cmd, text=True).splitlines()]
     print(tokenizer.decode(ids, skip_special_tokens=True))
 

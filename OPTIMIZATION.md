@@ -44,3 +44,13 @@ CPU 和 Metal 宿主程序构建通过，BF16、原 Q8、planar Q8 的 CPU fixtu
 基线为 `e27c967`。复用 `argmax_tiles` 和 `argmax_finish`，在单步生成的同一个 command buffer 中追加两次 dispatch。每 1024 个 logits 选出 argmax，再对各 tile 的结果规约。同分时取较小的 token ID，最终写入一个共享的 `uint32_t` 槽。Top-K 路径每个 tile 保留 K 个候选，再合并成全局 Top-K 并用 Gumbel-max 采样。允许通过 `tools/verify.py --gpu-sampling` 校验 greedy 一致、Top-K 候选和同种子重放。
 
 未插桩的 Q8 SIMD RMSNorm 24 题基线为 13.32 ms/token，GPU span 12.53 ms/token。两者相差约 0.79 ms/token。之前采样组的 1.32 ms 是 Host 总残差，其中 CPU argmax 约 0.14 ms。新版本的性能以 `--runtime-stats --gpu-top-k 1` 实机运行计量。
+
+## Joined Q8、融合与异步
+
+基线为 `d8dae98`。`tools/pack.py::packed_layout` 与 `Model` 增加 `QW35TX02`，让拼接矩阵共享一组连续 Q8 字节与 scale 平面。CPU 可以独立寻址每个子矩阵。实模型上，旧和新布局的 11 个位置 logits 逐字节相同。
+
+`State::encode` 可用合并 GEMV，并调度 `residual_norm`、`attention_prep`、`attention_step`、`delta_conv_norm` 与 `delta_recur_gates`。GPU 归约顺序变化须用 M4 Metal logits 验证。旧路径继续支持长上下文 Full Attention，可与融合路径共用 KV cache。
+
+`infer` 的异步路径交替保留在执行的 command buffer 和已经编码的后继。后继引用 GPU 产生的 token ID。Host 读取当前 token 并判断 EOS 后才提交后继。RoPE 表先写完，CPU 编码过程中不访问正在执行的共享 scratch。实机数字待测。[测试口径与命令](BENCHMARK.md#joined-q8-融合与异步提交)
+
+用 CPU 算子模拟新调度，520 个位置的 logits 匹配，覆盖在位置 512 切回长上下文 Attention。实模型的单步调度计数为 473 → 239。模拟异步输出匹配 8/8，人工构造 EOS 时已编码的后继未提交。Metal 宿主构建通过，Metal shader 和硬件计时仍待实机校验。

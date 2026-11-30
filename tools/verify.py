@@ -181,6 +181,7 @@ def main():
     parser.add_argument("--decode-batch", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--gpu-sampling", action="store_true", help="verify GPU greedy and seeded Top-K sampling")
     parser.add_argument("--fuse-decode", action="store_true", help="verify fused planar Q8 kernels")
+    parser.add_argument("--decode-async", action="store_true", help="verify asynchronous GPU greedy decode")
     parser.add_argument("--bf16-gemv", action="store_true")
     args = parser.parse_args()
     if args.q8_planar_joined:
@@ -206,11 +207,13 @@ def main():
         extra_flags.append("--bf16-gemv")
     if args.gdn_single:
         extra_flags.append("--gdn-single")
-    backends = args.backend or (["metal"] if extra_flags or args.decode_batch > 1 or args.gpu_sampling else ["cpu"])
+    backends = args.backend or (["metal"] if extra_flags or args.decode_batch > 1 or args.gpu_sampling or args.decode_async else ["cpu"])
     if args.decode_batch > 1 and any(b != "metal" for b in backends):
         parser.error("--decode-batch greater than 1 requires the metal backend")
     if args.gpu_sampling and any(b != "metal" for b in backends):
         parser.error("--gpu-sampling requires the metal backend")
+    if args.decode_async and (args.decode_batch != 1 or any(b != "metal" for b in backends)):
+        parser.error("--decode-async requires single-token generation with the metal backend")
     if extra_flags and any(b not in ("metal", "metal-step") for b in backends):
         parser.error("Metal kernel options require a Metal backend")
     if q8_flags and not args.q8:
@@ -298,6 +301,14 @@ def main():
                             if token not in order:
                                 raise AssertionError(f"GPU sampled {token}, which is outside Top-{top_k}")
                         print(f"{check} GPU Top-{top_k}: seeded replay and candidate checks passed", flush=True)
+                    if args.decode_async:
+                        gpu_flags = [*extra_flags, "--gpu-top-k", "1"]
+                        expected_ids = generate(args.binary, backend, packed, args.tokens, args.prefill_chunk,
+                                                args.gdn_block, gpu_flags)
+                        async_ids = generate(args.binary, backend, packed, args.tokens, args.prefill_chunk,
+                                             args.gdn_block, [*gpu_flags, "--decode-async"])
+                        np.testing.assert_array_equal(async_ids, expected_ids)
+                        print(f"{check} async GPU greedy: 4/4 match", flush=True)
                     if args.prefill_chunk > 1:
                         baseline_chunk = args.prefill_chunk if args.gdn_block else 1
                         baseline = run(args.binary, backend, packed, args.tokens, dump, baseline_chunk, False)

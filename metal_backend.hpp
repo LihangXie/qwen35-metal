@@ -189,17 +189,21 @@ struct Metal {
             stats->encode_ms += elapsed_ms(encoding_start);
             ++stats->command_buffers;
         }
+        wait(command, op, budget);
+    }
+
+    void wait(MTL::CommandBuffer* submitted, Op op = Op::Count, bool budget = false) {
         auto wait_start = stats ? Clock::now() : Clock::time_point{};
-        command->waitUntilCompleted();
+        submitted->waitUntilCompleted();
         if (budget) device->sampleTimestamps(&cpu_after, &gpu_after);
         if (stats) {
             ++stats->syncs;
             stats->wait_ms += elapsed_ms(wait_start);
         }
-        if (command->status() != MTL::CommandBufferStatusCompleted)
-            fail("Metal command failed", command->error());
+        if (submitted->status() != MTL::CommandBufferStatusCompleted)
+            fail("Metal command failed", submitted->error());
         if (stats || profile) {
-            double start = command->GPUStartTime(), end = command->GPUEndTime();
+            double start = submitted->GPUStartTime(), end = submitted->GPUEndTime();
             if (start > 0 && end >= start) {
                 double ms = (end - start) * 1000;
                 if (stats) {
@@ -231,6 +235,23 @@ struct Metal {
     void end() {
         if (!submit_per_op()) submit();
         token_pool = {};
+    }
+
+    NS::SharedPtr<MTL::CommandBuffer> finish_encoding() {
+        encoder->endEncoding();
+        if (stats) stats->encode_ms += elapsed_ms(encoding_start);
+        auto prepared = NS::RetainPtr(command);
+        token_pool = {};
+        return prepared;
+    }
+
+    void submit_async(MTL::CommandBuffer* prepared) {
+        auto start = stats ? Clock::now() : Clock::time_point{};
+        prepared->commit();
+        if (stats) {
+            ++stats->command_buffers;
+            stats->encode_ms += elapsed_ms(start);
+        }
     }
 
     void collect_budget() {
