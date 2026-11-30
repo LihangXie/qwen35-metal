@@ -22,10 +22,16 @@ def main():
     parser.add_argument("--q8-lm-head-split", action="store_true")
     parser.add_argument("--q8-fast", action="store_true")
     parser.add_argument("--decode-batch", type=int, choices=range(1, 9), default=1)
+    parser.add_argument("--gpu-top-k", type=int, choices=range(1, 33), default=0)
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--bf16-gemv", action="store_true")
     args = parser.parse_args()
     if args.decode_batch > 1 and args.backend != "metal":
         parser.error("--decode-batch greater than 1 requires the metal backend")
+    if args.gpu_top_k and args.backend != "metal":
+        parser.error("--gpu-top-k requires the metal backend")
+    if not 0 <= args.seed <= 0xffffffff:
+        parser.error("--seed must be a 32-bit unsigned integer")
     if args.gdn_block and args.prefill_chunk == 1:
         parser.error("--gdn-block requires --prefill-chunk greater than 1")
 
@@ -54,6 +60,8 @@ def main():
         cmd.append("--bf16-gemv")
     if args.q8_fast:
         cmd.append("--q8-fast")
+    if args.gpu_top_k:
+        cmd += ["--gpu-top-k", str(args.gpu_top_k), "--seed", str(args.seed)]
     ids = [int(line) for line in subprocess.check_output(cmd, text=True).splitlines()]
     print(tokenizer.decode(ids, skip_special_tokens=True))
 

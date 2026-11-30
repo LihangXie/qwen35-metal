@@ -38,7 +38,7 @@ struct Metal {
     MTL::Timestamp cpu_before = 0, gpu_before = 0, cpu_after = 0, gpu_after = 0;
 
     Metal(const Model& model, U size, bool step, bool q8_gemv_packed, bool q8_fused_mlp,
-          bool q8_lm_head_split, bool q8_fast, bool batched_decode, bool bf16_gemv)
+          bool q8_lm_head_split, bool q8_fast, bool argmax, bool bf16_gemv, bool topk = false)
         : pool(NS::TransferPtr(NS::AutoreleasePool::alloc()->init())),
           device(NS::TransferPtr(MTL::CreateSystemDefaultDevice())), step(step),
           q8_gemv_packed(q8_gemv_packed), q8_fused_mlp(q8_fused_mlp), q8_lm_head_split(q8_lm_head_split),
@@ -74,11 +74,13 @@ struct Metal {
             "attention_context", "residual_add", "swiglu",
             "sigmoid_gate", "delta_conv", "delta_l2", "delta_decay", "delta_recur", "matmul_bf16", "delta_recur_block",
             "mlp_gate_up_q8", "matvec_q8_split", "matvec_q8_planar_simd", "argmax_tiles", "argmax_finish",
-            "matvec_bf16_simd"
+            "matvec_bf16_simd", "topk_tiles", "topk_finish"
         };
         static_assert(std::size(names) == size_t(Op::Count));
         for (size_t i = 0; i < pipes.size(); ++i) {
-            if ((i == size_t(Op::ArgmaxTiles) || i == size_t(Op::ArgmaxFinish)) && !batched_decode) continue;
+            bool argmax_pipe = i == size_t(Op::ArgmaxTiles) || i == size_t(Op::ArgmaxFinish);
+            bool topk_pipe = i == size_t(Op::TopKTiles) || i == size_t(Op::TopKFinish);
+            if ((argmax_pipe && !argmax) || (topk_pipe && !topk)) continue;
             if (i == size_t(Op::Bf16SimdMatvec) && !bf16_gemv) continue;
             if (i == size_t(Op::FusedMlp) && !q8_fused_mlp) continue;
             if (i == size_t(Op::PlanarSimdMatvec) && !planar_q8) continue;
@@ -90,9 +92,9 @@ struct Metal {
             if (i == size_t(Op::Bf16SimdMatvec) &&
                 (pipes[i]->threadExecutionWidth() != 32 || pipes[i]->maxTotalThreadsPerThreadgroup() < 64))
                 throw std::runtime_error("BF16 SIMD GEMV requires two 32-lane SIMD groups");
-            if (i == size_t(Op::ArgmaxTiles) || i == size_t(Op::ArgmaxFinish)) {
+            if (argmax_pipe || topk_pipe) {
                 if (pipes[i]->threadExecutionWidth() != 32 || pipes[i]->maxTotalThreadsPerThreadgroup() < 128)
-                    throw std::runtime_error("GPU argmax requires four 32-lane SIMD groups");
+                    throw std::runtime_error("GPU sampling requires four 32-lane SIMD groups");
             }
         }
         if (int4 && (pipes[size_t(Op::Matvec)]->threadExecutionWidth() != 32 ||
@@ -303,7 +305,8 @@ struct Metal {
         NS::UInteger width = pipeline->threadExecutionWidth();
         if (op == Op::Norm) {
             encoder->dispatchThreadgroups(MTL::Size(count, 1, 1), MTL::Size(width, 1, 1));
-        } else if (op == Op::ArgmaxTiles || op == Op::ArgmaxFinish) {
+        } else if (op == Op::ArgmaxTiles || op == Op::ArgmaxFinish ||
+                   op == Op::TopKTiles || op == Op::TopKFinish) {
             encoder->dispatchThreadgroups(MTL::Size(count, 1, 1), MTL::Size(128, 1, 1));
         } else if (op == Op::PlanarSimdMatvec || op == Op::Bf16SimdMatvec || (op == Op::Matvec && int4)) {
             encoder->dispatchThreadgroups(MTL::Size((count + 7) / 8, 1, 1), MTL::Size(64, 1, 1));

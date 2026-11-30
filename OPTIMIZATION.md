@@ -38,3 +38,9 @@ CPU 和 Metal 宿主程序构建通过，BF16、原 Q8、planar Q8 的 CPU fixtu
 基线为 `eddba54`。三个固定样例的逐 dispatch 采样中，RMSNorm pass 合计 7.33 ms/token，这个口径含采样导致的 pass 切分。原 kernel 每行仅一个线程，串行遍历输入并逐元素写回。现由一个 SIMD group 处理一行，按 lane 交错读取，通过 `simd_sum` 汇总 FP32 平方和，并行应用原有权重与可选 SiLU 门控。保持 dispatch 数和命令提交结构，沿用 CPU reference。规约顺序随之改变，M4 Metal logits 正确性和端到端耗时待验收。
 
 基于 `f3ad6be` 的后续改动。当前模型的 256 维 Q/K、128 维 GDN 门控归一化和 1024 维隐藏层 RMSNorm 共用同一个 kernel。行宽和缓冲区位置满足 16 字节对齐时，改用 `float4` 访问 FP32 激活、权重和门控数据。Q/K 每 lane 处理两组，GDN 每 lane 处理一组。其他布局仍走逐元素 SIMD 实现。FP32 规约的分组随之改变，Metal 实机校验待跑。
+
+## 单步 GPU Sampling
+
+基线为 `e27c967`。复用 `argmax_tiles` 和 `argmax_finish`，在单步生成的同一个 command buffer 中追加两次 dispatch。每 1024 个 logits 选出 argmax，再对各 tile 的结果规约。同分时取较小的 token ID，最终写入一个共享的 `uint32_t` 槽。Top-K 路径每个 tile 保留 K 个候选，再合并成全局 Top-K 并用 Gumbel-max 采样。允许通过 `tools/verify.py --gpu-sampling` 校验 greedy 一致、Top-K 候选和同种子重放。
+
+未插桩的 Q8 SIMD RMSNorm 24 题基线为 13.32 ms/token，GPU span 12.53 ms/token。两者相差约 0.79 ms/token。之前采样组的 1.32 ms 是 Host 总残差，其中 CPU argmax 约 0.14 ms。新版本的性能以 `--runtime-stats --gpu-top-k 1` 实机运行计量。

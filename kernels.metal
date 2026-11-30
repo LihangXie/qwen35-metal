@@ -33,7 +33,7 @@ inline float unpack_q8(device const uchar* w, uint index) {
 }
 
 inline uint embed_token(device const float* s, constant Args& a) {
-    return a.groups ? uint(s[a.y]) : a.p;
+    return a.groups ? reinterpret_cast<device const uint*>(s)[a.y] : a.p;
 }
 
 inline float unpack_group64(device const uchar* w, uint index, uint elements, uint bits) {
@@ -109,7 +109,7 @@ kernel void argmax_finish(device float* s [[buffer(0)]], constant Args& a [[buff
                           uint simd [[simdgroup_index_in_threadgroup]]) {
     // std::max_element keeps the first token if its score is NaN.
     if (isnan(s[a.x])) {
-        if (tid == 0) s[a.out] = 0.0f;
+        if (tid == 0) reinterpret_cast<device uint*>(s)[a.out] = 0;
         return;
     }
     threadgroup TokenCandidate partial[4];
@@ -122,7 +122,72 @@ kernel void argmax_finish(device float* s [[buffer(0)]], constant Args& a [[buff
         }
     }
     best = reduce_tokens(best, partial, lane, simd);
-    if (tid == 0) s[a.out] = float(best.token);
+    if (tid == 0) reinterpret_cast<device uint*>(s)[a.out] = best.token;
+}
+
+inline bool after_token(TokenCandidate candidate, TokenCandidate previous) {
+    return candidate.value < previous.value ||
+        (candidate.value == previous.value && candidate.token > previous.token);
+}
+
+kernel void topk_tiles(device float* s [[buffer(0)]], constant Args& a [[buffer(2)]],
+                       uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup TokenCandidate partial[4];
+    uint base = group * 1024, end = min(base + 1024, a.n);
+    TokenCandidate previous{INFINITY, 0}, best;
+    for (uint rank = 0; rank < a.groups; ++rank) {
+        best = {-INFINITY, 0xffffffff};
+        for (uint i = base + tid; i < end; i += 128) {
+            TokenCandidate candidate{s[a.x + i], i};
+            if (rank == 0 || after_token(candidate, previous)) best = best_token(best, candidate);
+        }
+        best = reduce_tokens(best, partial, lane, simd);
+        if (tid == 0)
+            s[a.out + group * a.groups + rank] = best.token == 0xffffffff ? -1.0f : float(best.token);
+        previous = best;
+        // All lanes must finish reading partial before the next reduction writes to it.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+inline uint sample_hash(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+
+kernel void topk_finish(device float* s [[buffer(0)]], constant Args& a [[buffer(2)]],
+                        uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                        uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup TokenCandidate partial[4];
+    TokenCandidate previous{INFINITY, 0}, sampled{-INFINITY, 0xffffffff};
+    float maximum = 0.0f;
+    for (uint rank = 0; rank < a.groups; ++rank) {
+        TokenCandidate best{-INFINITY, 0xffffffff};
+        for (uint i = tid; i < a.n; i += 128) {
+            float slot = s[a.y + i];
+            if (slot < 0.0f) continue;
+            uint token = uint(slot);
+            TokenCandidate candidate{s[a.x + token], token};
+            if (rank == 0 || after_token(candidate, previous)) best = best_token(best, candidate);
+        }
+        best = reduce_tokens(best, partial, lane, simd);
+        if (best.token == 0xffffffff) break;
+        previous = best;
+        if (tid == 0) {
+            if (rank == 0) maximum = best.value;
+            // Gumbel-max samples the softmax of the retained logits at temperature 1.
+            uint random_bits = sample_hash(a.w ^ (a.p * 0x9e3779b9u + rank));
+            float uniform = (float(random_bits >> 9) + 0.5f) * (1.0f / 8388608.0f);
+            float centered = best.value == maximum ? 0.0f : best.value - maximum;
+            sampled = best_token(sampled, {centered - log(-log(uniform)), best.token});
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) reinterpret_cast<device uint*>(s)[a.out] = sampled.token == 0xffffffff ? 0 : sampled.token;
 }
 
 template <bool quantized>

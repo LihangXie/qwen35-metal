@@ -147,6 +147,10 @@ Metal 可用 `--decode-batch 4` 将后续最多四步 greedy generation 编入�
 
 [INT4 布局、CPU 结果与验收](docs/optimization-log/017-metal-int4-group64.md)
 
+### Metal GPU Sampling
+
+引擎、`tools/chat.py` 和 `tools/benchmark.py` 可传 `--gpu-top-k 1`，在 GPU 上执行 greedy argmax。设为 `2` 至 `32` 时，在精确 Top-K 内按温度 1 的 softmax 分布采样，可用 `--seed N` 重放同一输入的采样序列。LM Head 和规约共用原有提交，CPU 每个 token 只读取 4 字节 ID。默认模式沿用 CPU greedy，可用于验证。启用 GPU 采样的 benchmark 中，`prefill_to_logits_ms` 的结束标记还包含首 token 的 GPU 规约。
+
 ## 优化日志
 
 [按步骤阅读实现、数值验收和性能增量](docs/optimization-log/README.md)。
