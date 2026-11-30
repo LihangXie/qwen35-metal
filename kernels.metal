@@ -42,6 +42,14 @@ kernel void embed_q8(device float* s [[buffer(0)]], device const uchar* w [[buff
     s[a.out + i] = unpack_q8(w + a.w, a.p * a.n + i);
 }
 
+kernel void embed_q8_planar(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                            constant Args& a [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    device const char* values = reinterpret_cast<device const char*>(w + a.w);
+    device const float* scales = reinterpret_cast<device const float*>(values + a.aux * a.n);
+    uint index = a.p * a.n + i;
+    s[a.out + i] = float(values[index]) * scales[index / 32];
+}
+
 template <bool quantized>
 inline void matvec_row(device float* s, device const uchar* w, constant Args& a,
                        uint row, uint lane, uint width) {
@@ -116,6 +124,41 @@ kernel void matvec_q8_split(device float* s [[buffer(0)]], device const uchar* w
         }
         sum0 += dot0 * first[block].scale;
         sum1 += dot1 * second[block].scale;
+    }
+    sum0 = simd_sum(sum0);
+    sum1 = simd_sum(sum1);
+    if (lane == 0) {
+        partial[0][simd] = sum0;
+        partial[1][simd] = sum1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0 && lane < 2 && row + lane < a.count) {
+        s[a.out + row + lane] = partial[lane][0] + partial[lane][1] + partial[lane][2] + partial[lane][3];
+    }
+}
+
+// The packed bytes form a contiguous plane, with a separate plane of block scales.
+kernel void matvec_q8_planar(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                             constant Args& a [[buffer(2)]], uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[2][4];
+    uint row = group * 2, next_row = min(row + 1, a.count - 1);
+    uint blocks_per_row = a.n / 32;
+    device const uchar* weights = w + a.w;
+    device const float* scales = reinterpret_cast<device const float*>(weights + a.count * a.n);
+    device const uint2* first = reinterpret_cast<device const uint2*>(weights + row * a.n);
+    device const uint2* second = reinterpret_cast<device const uint2*>(weights + next_row * a.n);
+    device const packed_float4* input = reinterpret_cast<device const packed_float4*>(s + a.x);
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (uint block = simd * 8 + lane / 4; block < blocks_per_row; block += 32) {
+        uint vector = block * 4 + lane % 4;
+        float4 x0 = float4(input[2 * vector]);
+        float4 x1 = float4(input[2 * vector + 1]);
+        uint2 w0 = first[vector], w1 = second[vector];
+        float dot0 = dot(float4(as_type<char4>(w0.x)), x0) + dot(float4(as_type<char4>(w0.y)), x1);
+        float dot1 = dot(float4(as_type<char4>(w1.x)), x0) + dot(float4(as_type<char4>(w1.y)), x1);
+        sum0 += dot0 * scales[row * blocks_per_row + block];
+        sum1 += dot1 * scales[next_row * blocks_per_row + block];
     }
     sum0 = simd_sum(sum0);
     sum1 = simd_sum(sum1);

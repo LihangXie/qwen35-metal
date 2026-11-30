@@ -35,12 +35,12 @@ def fixture(path):
     model.to(torch.bfloat16).save_pretrained(path)
 
 
-def reference(checkpoint, packed, prompt, q8):
+def reference(checkpoint, packed, prompt, weight_format):
     config = json.loads((checkpoint / "config.json").read_text())
     model_type = Qwen3_5ForConditionalGeneration if "text_config" in config else Qwen3_5ForCausalLM
     model = model_type.from_pretrained(
         checkpoint, dtype=torch.float32, attn_implementation="eager").eval()
-    if q8:
+    if weight_format:
         # Independently dequantize the packed matrices for the Q8 numerical reference.
         offset = 96
         weights = model.state_dict()
@@ -55,8 +55,15 @@ def reference(checkpoint, packed, prompt, q8):
                 dtype = np.dtype([("scale", "<f4"), ("values", "i1", (32,))])
                 for start in range(0, blocks, 65536):
                     count = min(65536, blocks - start)
-                    data = np.frombuffer(stream.read(count * 36), dtype=dtype)
-                    values = (data["scale"][:, None] * data["values"]).reshape(-1)
+                    if weight_format == 2:
+                        stream.seek(offset + start * 32)
+                        quants = np.frombuffer(stream.read(count * 32), dtype="i1").reshape(-1, 32)
+                        stream.seek(offset + blocks * 32 + start * 4)
+                        scales = np.frombuffer(stream.read(count * 4), dtype="<f4")
+                    else:
+                        data = np.frombuffer(stream.read(count * 36), dtype=dtype)
+                        quants, scales = data["values"], data["scale"]
+                    values = (scales[:, None] * quants).reshape(-1)
                     weights[name].view(-1)[start * 32:(start + count) * 32].copy_(torch.from_numpy(values))
                 offset += blocks * 36
     with torch.inference_mode():
@@ -106,6 +113,7 @@ def main():
     parser.add_argument("--packed-dir", type=Path, help="retain the validated packed weights")
     precision = parser.add_mutually_exclusive_group()
     precision.add_argument("--q8", action="store_true", help="check Q8 only")
+    precision.add_argument("--q8-planar", action="store_true", help="check planar Q8 only")
     precision.add_argument("--both", action="store_true", help="check BF16 and Q8")
     parser.add_argument("--tokens", nargs="+", type=int, default=[15, 21, 34, 9, 15, 8, 55, 89, 21])
     parser.add_argument("--atol", type=float, default=2e-4)
@@ -115,17 +123,25 @@ def main():
     parser.add_argument("--q8-lm-head-split", action="store_true")
     parser.add_argument("--q8-fast", action="store_true")
     args = parser.parse_args()
-    q8_flags = [flag for flag, enabled in (("--q8-gemv-packed", args.q8_gemv_packed),
-                                         ("--q8-fused-mlp", args.q8_fused_mlp),
-                                         ("--q8-lm-head-split", args.q8_lm_head_split),
-                                         ("--q8-fast", args.q8_fast)) if enabled]
-    extra_flags = q8_flags + (["--gdn-single"] if args.gdn_single else [])
+    q8_options = (
+        ("--q8-gemv-packed", args.q8_gemv_packed),
+        ("--q8-fused-mlp", args.q8_fused_mlp),
+        ("--q8-lm-head-split", args.q8_lm_head_split),
+    )
+    q8_flags = [flag for flag, enabled in q8_options if enabled]
+    extra_flags = q8_flags.copy()
+    if args.q8_fast:
+        extra_flags.append("--q8-fast")
+    if args.gdn_single:
+        extra_flags.append("--gdn-single")
     backends = args.backend or (["metal"] if extra_flags else ["cpu"])
     if extra_flags and any(b not in ("metal", "metal-step") for b in backends):
         parser.error("Metal kernel options require a Metal backend")
     if q8_flags and not args.q8:
         parser.error("Q8 Metal kernel options require --q8")
-    if (args.q8 or args.both) and args.prefill_chunk > 1:
+    if args.q8_fast and not (args.q8 or args.q8_planar):
+        parser.error("--q8-fast requires --q8 or --q8-planar")
+    if (args.q8 or args.q8_planar or args.both) and args.prefill_chunk > 1:
         parser.error("chunked prefill requires BF16 weights")
     if args.gdn_block and args.prefill_chunk == 1:
         parser.error("--gdn-block requires --prefill-chunk greater than 1")
@@ -139,13 +155,14 @@ def main():
         packed_dir = args.packed_dir or work
         packed_dir.mkdir(parents=True, exist_ok=True)
         original = reference(checkpoint, None, args.tokens, False)
-        for q8 in ([False, True] if args.both else [args.q8]):
-            label = "Q8" if q8 else "BF16"
+        formats = [0, 1] if args.both else [2 if args.q8_planar else int(args.q8)]
+        for weight_format in formats:
+            label = ("BF16", "Q8", "Q8-planar")[weight_format]
             packed = packed_dir / f"qwen35-{label.lower()}.bin"
             print(f"Checking {label}", flush=True)
-            pack(checkpoint, packed, q8)
-            expected = reference(checkpoint, packed, args.tokens, True) if q8 else original
-            if q8:
+            pack(checkpoint, packed, weight_format)
+            expected = reference(checkpoint, packed, args.tokens, weight_format) if weight_format else original
+            if weight_format:
                 delta = np.abs(expected - original)
                 greedy = np.count_nonzero(expected.argmax(axis=-1) == original.argmax(axis=-1))
                 print(f"Q8 drift: max_abs={delta.max():.7g} mean_abs={delta.mean():.7g} "

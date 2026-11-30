@@ -20,6 +20,7 @@ struct Metal {
     bool q8_fused_mlp;
     bool q8_lm_head_split;
     bool q8_fast;
+    bool planar_q8;
     DecodeProfile* profile = nullptr;
     bool lm_head = false;
 
@@ -28,7 +29,7 @@ struct Metal {
         : pool(NS::TransferPtr(NS::AutoreleasePool::alloc()->init())),
           device(NS::TransferPtr(MTL::CreateSystemDefaultDevice())), step(step),
           q8_gemv_packed(q8_gemv_packed), q8_fused_mlp(q8_fused_mlp), q8_lm_head_split(q8_lm_head_split),
-          q8_fast(q8_fast) {
+          q8_fast(q8_fast), planar_q8(model.c.planar_q8()) {
         if (!device) throw std::runtime_error("no Metal device available in this process");
         if (!device->hasUnifiedMemory())
             throw std::runtime_error("Metal with unified memory is required");
@@ -52,8 +53,9 @@ struct Metal {
         auto library = NS::TransferPtr(device->newLibrary(string(metal_source), options.get(), &error));
         if (!library) fail("Metal shader compilation failed", error);
         const char* names[] = {
-            model.c.q8 ? "embed_q8" : "embed_bf16",
-            q8_gemv_packed ? "matvec_q8_packed" : model.c.q8 ? "matvec_q8" : "matvec_bf16",
+            planar_q8 ? "embed_q8_planar" : model.c.quantized() ? "embed_q8" : "embed_bf16",
+            planar_q8 ? "matvec_q8_planar" : q8_gemv_packed ? "matvec_q8_packed"
+                      : model.c.quantized() ? "matvec_q8" : "matvec_bf16",
             "rms_norm", "rope", "copy_values", "attention_scores", "softmax",
             "attention_context", "residual_add", "swiglu",
             "sigmoid_gate", "delta_conv", "delta_l2", "delta_decay", "delta_recur", "matmul_bf16", "delta_recur_block",
@@ -62,7 +64,7 @@ struct Metal {
         static_assert(std::size(names) == size_t(Op::Count));
         for (size_t i = 0; i < pipes.size(); ++i) {
             if (i == size_t(Op::FusedMlp) && !q8_fused_mlp) continue;
-            if (i == size_t(Op::SplitMatvec) && !(q8_lm_head_split || q8_fast)) continue;
+            if (i == size_t(Op::SplitMatvec) && !(q8_lm_head_split || (q8_fast && !planar_q8))) continue;
             auto function = NS::TransferPtr(library->newFunction(string(names[i])));
             if (!function) throw std::runtime_error(std::string("missing Metal shader ") + names[i]);
             pipes[i] = NS::TransferPtr(device->newComputePipelineState(function.get(), &error));
@@ -70,8 +72,8 @@ struct Metal {
         }
         if (q8_gemv_packed && pipes[size_t(Op::Matvec)]->threadExecutionWidth() != 32)
             throw std::runtime_error("packed Q8 GEMV requires 32 SIMD lanes");
-        if (q8_lm_head_split || q8_fast) {
-            auto* pipeline = pipes[size_t(Op::SplitMatvec)].get();
+        if (planar_q8 || q8_lm_head_split || q8_fast) {
+            auto* pipeline = pipes[size_t(planar_q8 ? Op::Matvec : Op::SplitMatvec)].get();
             if (pipeline->threadExecutionWidth() != 32 || pipeline->maxTotalThreadsPerThreadgroup() < 128)
                 throw std::runtime_error("split Q8 GEMV requires four 32-lane SIMD groups");
         }
@@ -128,20 +130,20 @@ struct Metal {
 
     void run(Op op, Args a, U count, bool finish_group = true) {
         // Small gate projections use the original geometry rather than a cross-group reduction.
-        if (q8_fast && op == Op::Matvec && count >= 128) op = Op::SplitMatvec;
+        if (q8_fast && !planar_q8 && op == Op::Matvec && count >= 128) op = Op::SplitMatvec;
         if (submit_per_op()) open_command();
         auto* pipeline = pipes[size_t(op)].get();
         a.count = count;
         encoder->setComputePipelineState(pipeline);
         encoder->setBytes(&a, sizeof(a), 2);
         NS::UInteger width = pipeline->threadExecutionWidth();
-        if (op == Op::Matvec || op == Op::FusedMlp) {
+        if (op == Op::SplitMatvec || (op == Op::Matvec && planar_q8)) {
+            encoder->dispatchThreadgroups(MTL::Size((count + 1) / 2, 1, 1), MTL::Size(128, 1, 1));
+        } else if (op == Op::Matvec || op == Op::FusedMlp) {
             constexpr U simdgroups = 4;
             U rows_per_group = op == Op::Matvec && q8_gemv_packed ? 4 * simdgroups : simdgroups;
             encoder->dispatchThreadgroups(MTL::Size((count + rows_per_group - 1) / rows_per_group, 1, 1),
                                           MTL::Size(width * simdgroups, 1, 1));
-        } else if (op == Op::SplitMatvec) {
-            encoder->dispatchThreadgroups(MTL::Size((count + 1) / 2, 1, 1), MTL::Size(128, 1, 1));
         } else if (op == Op::Matmul) {
             encoder->dispatchThreadgroups(MTL::Size((count + 15) / 16, (a.p + 7) / 8, 1),
                                           MTL::Size(128, 1, 1));

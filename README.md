@@ -119,6 +119,10 @@ Metal Q8 可用 `--q8-fused-mlp` 将 gate 投影、up 投影和 SwiGLU 合为一
 
 [实现与验收](docs/optimization-log/012-metal-q8-fast.md)
 
+### Q8 连续权重布局
+
+`tools/pack.py --q8-planar` 将每个矩阵的 INT8 权重和 FP32 block scale 分开存放。运行时按文件格式选择向量化读取，支持 CPU 和 Metal。原 Q8 模型加载方式不变。[布局与验证](docs/optimization-log/013-metal-q8-planar.md)
+
 ## 优化日志
 
 [按步骤阅读实现、数值验收和性能增量](docs/optimization-log/README.md)。

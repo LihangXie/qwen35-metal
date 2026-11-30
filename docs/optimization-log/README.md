@@ -17,3 +17,4 @@
 | [010](010-metal-q8-lm-head-split.md) | Metal Q8 LM head 多 SIMD group 规约 |
 | [011](011-metal-gdn-single.md) | Metal Gated DeltaNet 单 token 并行递推 |
 | [012](012-metal-q8-fast.md) | Metal Q8 模型层 GEMV 与投影并发 |
+| [013](013-metal-q8-planar.md) | Q8 连续权重布局与 Metal 向量化读取 |

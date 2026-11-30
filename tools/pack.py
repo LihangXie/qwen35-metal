@@ -50,12 +50,14 @@ def tensor_layout(config):
     yield prefix + ".norm.weight", (d,)
 
 
-def quantize(out, raw, start, length):
+def quantize(out, raw, start, length, planar):
     import numpy as np
 
     # A block stores one little-endian FP32 scale followed by 32 signed bytes.
     dtype = np.dtype([("scale", "<f4"), ("values", "i1", (32,))])
     chunk = 1 << 21
+    base = out.tell()
+    elements = length // 2
     for offset in range(0, length, chunk):
         size = min(chunk, length - offset)
         bits = np.frombuffer(raw, dtype="<u2", count=size // 2, offset=start + offset)
@@ -65,10 +67,16 @@ def quantize(out, raw, start, length):
         blocks["scale"] = scale
         divisor = np.where(scale == 0, np.float32(1), scale)
         blocks["values"] = np.clip(np.rint(values / divisor[:, None]), -127, 127)
-        out.write(blocks.tobytes())
+        if planar:
+            out.seek(base + offset // 2)
+            out.write(blocks["values"].tobytes())
+            out.seek(base + elements + offset // 16)
+            out.write(blocks["scale"].tobytes())
+        else:
+            out.write(blocks.tobytes())
 
 
-def pack(directory, output, q8):
+def pack(directory, output, weight_format):
     config = json.loads((directory / "config.json").read_text())
     c = text_config(config)
     rope = c["rope_parameters"]
@@ -88,7 +96,7 @@ def pack(directory, output, q8):
         "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim",
         "linear_value_head_dim", "linear_conv_kernel_dim")]
     full_mask = sum(1 << i for i, kind in enumerate(layers) if kind == "full_attention")
-    header = struct.pack("<8s16I2f16x", b"QW35TX01", *dims, q8, rotary, *linear, full_mask,
+    header = struct.pack("<8s16I2f16x", b"QW35TX01", *dims, weight_format, rotary, *linear, full_mask,
                          c["rms_norm_eps"], rope["rope_theta"])
     index = directory / "model.safetensors.index.json"
     if index.exists():
@@ -150,10 +158,10 @@ def pack(directory, output, q8):
                             count = min(65536, elements - i)
                             bits = struct.unpack_from(f"<{count}H", raw, base + start + 2 * i)
                             out.write(struct.pack(f"<{count}I", *(b << 16 for b in bits)))
-                    elif q8 and len(shape) == 2:
+                    elif weight_format and len(shape) == 2:
                         if shape[1] % 32:
                             raise ValueError("Q8 requires columns divisible by 32")
-                        quantize(out, raw, base + start, end - start)
+                        quantize(out, raw, base + start, end - start, weight_format == 2)
                     else:
                         with memoryview(raw)[base + start:base + end] as view:
                             out.write(view)
@@ -167,6 +175,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--q8", action="store_true")
+    precision = parser.add_mutually_exclusive_group()
+    precision.add_argument("--q8", action="store_true")
+    precision.add_argument("--q8-planar", action="store_true")
     args = parser.parse_args()
-    pack(args.checkpoint, args.output, args.q8)
+    pack(args.checkpoint, args.output, 2 if args.q8_planar else int(args.q8))
