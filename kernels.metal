@@ -414,6 +414,31 @@ kernel void rms_norm(device float* s [[buffer(0)]], device const uchar* w [[buff
                      uint lane [[thread_index_in_simdgroup]], uint width [[threads_per_simdgroup]]) {
     device float* out = s + a.out + row * a.n;
     device const float* x = s + a.x + row * a.n;
+    uint aligned_offsets = a.n | a.x | a.out | (a.groups ? a.y : 0u);
+    if ((aligned_offsets & 3u) == 0 && (a.w & 15u) == 0) {
+        uint vectors = a.n / 4;
+        device const float4* input = reinterpret_cast<device const float4*>(x);
+        device float4* output = reinterpret_cast<device float4*>(out);
+        device const float4* weights = reinterpret_cast<device const float4*>(w + a.w);
+        float sum = 0.0f;
+        for (uint i = lane; i < vectors; i += width) {
+            float4 value = input[i];
+            sum += dot(value, value);
+        }
+        sum = simd_sum(sum);
+        float scale = 1.0f / sqrt(sum / float(a.n) + a.eps);
+        for (uint i = lane; i < vectors; i += width) {
+            float4 value = (input[i] * scale) * (weights[i] + float(a.p));
+            if (a.groups) {
+                device const float4* gate = reinterpret_cast<device const float4*>(s + a.y + row * a.n);
+                float4 z = gate[i];
+                value *= z / (1.0f + exp(-z));
+            }
+            output[i] = value;
+        }
+        return;
+    }
+
     float sum = 0.0f;
     for (uint i = lane; i < a.n; i += width) sum += x[i] * x[i];
     sum = simd_sum(sum);
