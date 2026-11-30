@@ -137,3 +137,17 @@ p="$HOME/project/macOcr/vllm-mlx/.venv/bin/python"
 静态计算中，同输入投影减少 90 次 dispatch，ResidualNorm 减少 48 次，GDN 减少 36 次，短上下文 Full Attention 减少 60 次。固定题集范围内预计总数从 473 降至 239，需用 runtime stats 核对。异步路径会提前生成 decode 位置的 RoPE 表，避免 GPU 执行时 CPU 写共享 scratch。保持每步一次提交和一次完成等待，单独记录 GPU span、编码时间和墙钟时间。等待指标只统计真正等待的时长，采样口径和串行版本的重叠区间不同。
 
 [SIMD RMSNorm 基准](benchmarks/results/q8-rmsnorm-simd.json) · [float4 + GPU greedy 基准](benchmarks/results/q8-gpu-sampling.json)
+
+## Q8 分块 Prefill
+
+MT-Bench 题 140 的 355-token prompt，原逐 token prefill 三次中位 TTFT 为 3417.15 ms，prefill 中位 103.89 tok/s，Flash-Decoding 平均 85.64 tok/s。原路径每次 355 次 prefill 提交。使用 32-token chunk 时，预期有 11 个完整块和一个 3-token 尾块，共 12 次提交。沿用相同权重、生成设置和题号。
+
+```sh
+"$HOME/project/macOcr/vllm-mlx/.venv/bin/python" tools/benchmark.py \
+  --model weights/qwen35-q8-planar-joined.bin \
+  --prefill-chunk 32 --gdn-block --q8-fast --fuse-decode --flash-decode \
+  --gpu-top-k 1 --decode-async --runtime-stats --question-id 140 --repeat 3 \
+  --output build/q8-prefill-chunk32-355.json
+```
+
+同时比较首 token 延迟、prefill 吞吐、decode 吞吐和完整生成 token ID。该计时从引擎预热后开始，prefill 与 decode 共用同一请求状态。

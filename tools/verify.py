@@ -225,8 +225,8 @@ def main():
         parser.error("Q8 Metal kernel options require --q8")
     if args.q8_fast and not (args.q8 or args.q8_planar):
         parser.error("--q8-fast requires --q8 or --q8-planar")
-    if (args.q8 or args.q8_planar or args.both) and args.prefill_chunk > 1:
-        parser.error("chunked prefill currently supports BF16 and INT4 model files")
+    if (args.q8 or args.both) and args.prefill_chunk > 1:
+        parser.error("chunked Q8 prefill requires planar Q8 weights")
     if args.gdn_block and args.prefill_chunk == 1:
         parser.error("--gdn-block requires --prefill-chunk greater than 1")
     torch.set_num_threads(2)
@@ -315,13 +315,15 @@ def main():
                         np.testing.assert_array_equal(async_ids, expected_ids)
                         print(f"{check} async GPU greedy: 4/4 match", flush=True)
                     if args.prefill_chunk > 1:
-                        baseline_chunk = args.prefill_chunk if args.gdn_block else 1
-                        baseline = run(args.binary, backend, packed, args.tokens, dump, baseline_chunk, False)
-                        name = "GDN block vs. per-token recurrence" if args.gdn_block else "chunked vs. tokenwise"
+                        baseline_chunk = args.prefill_chunk if args.gdn_block and not args.q8_planar else 1
+                        baseline = run(args.binary, backend, packed, args.tokens, dump,
+                                       baseline_chunk, False, extra_flags)
+                        name = "GDN block vs. per-token recurrence" if baseline_chunk > 1 else "chunked vs. tokenwise"
                         compare(f"{check} {name}", actual, baseline, args.atol, args.rtol)
                         greedy = generate(args.binary, backend, packed, args.tokens, args.prefill_chunk,
-                                          args.gdn_block)
-                        expected_ids = generate(args.binary, backend, packed, args.tokens, baseline_chunk, False)
+                                          args.gdn_block, extra_flags)
+                        expected_ids = generate(args.binary, backend, packed, args.tokens,
+                                                baseline_chunk, False, extra_flags)
                         np.testing.assert_array_equal(greedy, expected_ids)
                         print(f"{check} generated tokens: 4/4 match", flush=True)
                 except subprocess.CalledProcessError as error:

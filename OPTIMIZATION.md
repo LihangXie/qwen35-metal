@@ -60,3 +60,9 @@ CPU 和 Metal 宿主程序构建通过，BF16、原 Q8、planar Q8 的 CPU fixtu
 基线为 `861d595`。`attention_split` 按 Query head × KV 分块派发，每块处理最多 64 个位置并输出局部最大值、指数和及加权 V。 `attention_merge` 将中间量按全局最大值重缩放，合并后应用原输出门控。以 355 个上下文 token 为例，Score 和 V 累加由每层 8 个 threadgroup 改为 48 个，另有 8 个合并组。256 以下沿用原短上下文路径，512 以上的 decode 也可走分块。FP32 KV、GQA 映射和 prefill 保持原状，便于定位收益。
 
 CPU 模拟覆盖 545 个位置，跨越 256 和 512，logits 最大绝对误差为 3.58e-7。独立数值测试覆盖不完整的最后一块和多轮合并，最长 8193 位置。Metal 宿主构建通过，shader 及性能待 M4 验证。问题 140 的基线是 77.07 tok/s 和 12.9753 ms/token。
+
+## Planar Q8 分块 Prefill
+
+基线为 `3cb5300`。`matmul_q8_planar` 以 16×16 输出 tile 和 32 列权重步长进行 FP32 SIMD-group 矩阵累加，兼容 joined 权重的子矩阵 scale 起点。RoPE 和卷积按块发射，GDN 每通道仍按时间顺序更新，短上下文 Attention 使用逐 Query 的因果长度。长上下文保留原注意力路径。切换到 decode 时，单 token 投影视图复用 chunk arena 内的紧凑切片。
+
+在 33-token CPU fixture 上，32+1 分块和逐 token logits 逐位一致，随后生成的 4 个 token 全部匹配。CPU 模拟融合路径，覆盖 33、355、529 token prompt 和随后各 8 步 decode，logits 最大误差 3.58e-7。Metal 宿主构建通过，shader 数值与耗时待 M4 验证。[跑分命令](BENCHMARK.md#q8-分块-prefill)

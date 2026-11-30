@@ -161,6 +161,8 @@ Metal 可用 `--decode-batch 4` 将后续最多四步 greedy generation 编入�
 
 `--flash-decode --fuse-decode` 在 decode 看到至少 256 个上下文 token 时，将每个 Query head 的 KV 序列按 64 个位置切块。一个 kernel 计算各块的局部输出和 softmax 统计量，另一个 kernel 合并结果。短上下文沿用单组融合 Attention，预填充沿用现有路径。KV 缓存保持 FP32。
 
+planar Q8（包括 joined 权重）可用 `--prefill-chunk 32 --gdn-block` 批量处理 prompt。保持已有权重和单 token decode 路径。三个阶段的计时及复现命令见 [Q8 分块 Prefill](BENCHMARK.md#q8-分块-prefill)。
+
 | 固定 24 题 Q8 | Decode（tok/s） | TPOT（ms） | TTFT p50（ms） |
 |---|---:|---:|---:|
 | SIMD RMSNorm | 75.05 | 13.32 | 330.85 |

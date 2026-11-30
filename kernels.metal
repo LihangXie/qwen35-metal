@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 struct Args {
@@ -477,6 +478,46 @@ kernel void matmul_bf16(device float* s [[buffer(0)]], device const uchar* w [[b
     if (row < a.count && token < a.p) s[a.out + token * a.count + row] = sum;
 }
 
+// A 16-token by 16-channel tile. Four SIMD groups each accumulate an FP32 8x8 subtile.
+kernel void matmul_q8_planar(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                             constant Args& a [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float inputs[16][32], weights[16][32], output[16][16];
+    uint tile_m = 8 * (simd / 2), tile_n = 8 * (simd % 2);
+    simdgroup_float8x8 sum = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    device const char* quants = reinterpret_cast<device const char*>(w + a.w);
+    device const float* scales = reinterpret_cast<device const float*>(w +
+        (a.scale_offset ? a.scale_offset : a.w + a.count * a.n));
+
+    for (uint begin = 0; begin < a.n; begin += 32) {
+        for (uint i = tid; i < 16 * 32; i += 128) {
+            uint row = i / 32, col = i % 32, k = begin + col;
+            uint token = group.y * 16 + row, channel = group.x * 16 + row;
+            inputs[row][col] = token < a.p && k < a.n ? s[a.x + token * a.n + k] : 0.0f;
+            uint index = channel * a.n + k;
+            weights[row][col] = channel < a.count && k < a.n
+                ? float(quants[index]) * scales[index / 32] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint k = 0; k < 32; k += 8) {
+            simdgroup_float8x8 x, weight;
+            simdgroup_load(x, &inputs[tile_m][k], 32);
+            simdgroup_load(weight, &weights[tile_n][k], 32, ulong2(0), true);
+            simdgroup_multiply_accumulate(sum, x, weight, sum);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    simdgroup_store(sum, &output[tile_m][tile_n], 16);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 16 * 16; i += 128) {
+        uint row = i / 16, col = i % 16;
+        uint token = group.y * 16 + row, channel = group.x * 16 + col;
+        if (token < a.p && channel < a.count)
+            s[a.out + token * a.count + channel] = output[row][col];
+    }
+}
+
 kernel void rms_norm(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
                      constant Args& a [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
                      uint lane [[thread_index_in_simdgroup]], uint width [[threads_per_simdgroup]]) {
@@ -565,13 +606,15 @@ kernel void attention_prep(device float* s [[buffer(0)]], device const uchar* w 
 }
 
 kernel void attention_step(device float* s [[buffer(0)]], constant Args& a [[buffer(2)]],
-                           uint head [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                           uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
     threadgroup float scores[512];
     threadgroup float max_parts[4], sum_parts[4];
+    uint head = a.tokens ? group % a.aux : group;
+    uint causal = a.p + (a.tokens ? group / a.aux : 0);
     uint kv = (head / a.groups) * a.n;
-    device const float* q = s + a.x + head * a.n;
-    for (uint pos = simd; pos < a.p; pos += 4) {
+    device const float* q = s + a.x + group * a.n;
+    for (uint pos = simd; pos < causal; pos += 4) {
         device const float* key = s + a.y + pos * a.stride + kv;
         float dot_product = 0.0f;
         for (uint i = lane; i < a.n; i += 32) dot_product += q[i] * key[i];
@@ -580,13 +623,13 @@ kernel void attention_step(device float* s [[buffer(0)]], constant Args& a [[buf
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float maximum = -INFINITY;
-    for (uint pos = tid; pos < a.p; pos += 128) maximum = max(maximum, scores[pos]);
+    for (uint pos = tid; pos < causal; pos += 128) maximum = max(maximum, scores[pos]);
     maximum = simd_max(maximum);
     if (lane == 0) max_parts[simd] = maximum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     maximum = max(max(max_parts[0], max_parts[1]), max(max_parts[2], max_parts[3]));
     float sum = 0.0f;
-    for (uint pos = tid; pos < a.p; pos += 128) {
+    for (uint pos = tid; pos < causal; pos += 128) {
         float probability = exp(scores[pos] - maximum);
         scores[pos] = probability;
         sum += probability;
@@ -595,14 +638,15 @@ kernel void attention_step(device float* s [[buffer(0)]], constant Args& a [[buf
     if (lane == 0) sum_parts[simd] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     sum = (sum_parts[0] + sum_parts[1]) + (sum_parts[2] + sum_parts[3]);
-    for (uint pos = tid; pos < a.p; pos += 128) scores[pos] /= sum;
+    for (uint pos = tid; pos < causal; pos += 128) scores[pos] /= sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = tid; i < a.n; i += 128) {
         float context = 0.0f;
-        for (uint pos = 0; pos < a.p; ++pos)
+        for (uint pos = 0; pos < causal; ++pos)
             context += scores[pos] * s[a.scratch0 + pos * a.stride + kv + i];
-        float gate = s[a.scratch1 + (2 * head + 1) * a.n + i];
-        s[a.out + head * a.n + i] = context / (1.0f + exp(-gate));
+        uint gate_row = a.tokens ? group : 2 * head + 1;
+        float gate = s[a.scratch1 + gate_row * a.n + i];
+        s[a.out + group * a.n + i] = context / (1.0f + exp(-gate));
     }
 }
 
@@ -690,7 +734,8 @@ kernel void rope(device float* s [[buffer(0)]], constant Args& a [[buffer(2)]],
                  uint i [[thread_position_in_grid]]) {
     uint half_dim = a.n / 2, j = i % half_dim;
     uint k = a.out + (i / half_dim) * a.stride + j;
-    float c = s[a.x + j], t = s[a.y + j];
+    uint position_offset = a.p ? (i / (a.p * half_dim)) * half_dim : 0;
+    float c = s[a.x + position_offset + j], t = s[a.y + position_offset + j];
     float left = s[k], right = s[k + half_dim];
     s[k] = left * c - right * t;
     s[k + half_dim] = right * c + left * t;
@@ -759,7 +804,12 @@ inline float conv_channel(device float* history, device const uchar* weights, ui
 
 kernel void delta_conv(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
                        constant Args& a [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-    s[a.out + i] = conv_channel(s + a.y + i * a.n, w + a.w + 4 * i * a.n, a.n, s[a.out + i]);
+    device float* history = s + a.y + i * a.n;
+    device const uchar* weights = w + a.w + 4 * i * a.n;
+    for (uint t = 0; t < max(1u, a.tokens); ++t) {
+        uint slot = a.out + t * a.count + i;
+        s[slot] = conv_channel(history, weights, a.n, s[slot]);
+    }
 }
 
 kernel void delta_conv_norm(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],

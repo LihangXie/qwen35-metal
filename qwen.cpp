@@ -379,9 +379,10 @@ struct Cpu {
         case Op::Rope:
             for (U i = 0; i < count; ++i) {
                 U half = a.n / 2, j = i % half, k = (i / half) * a.stride + j;
+                U position = a.p ? (i / (a.p * half)) * half + j : j;
                 float left = out[k], right = out[k + half];
-                out[k] = left * x[j] - right * y[j];
-                out[k + half] = right * x[j] + left * y[j];
+                out[k] = left * x[position] - right * y[position];
+                out[k + half] = right * x[position] + left * y[position];
             }
             break;
         case Op::Copy:
@@ -433,11 +434,14 @@ struct Cpu {
         case Op::Conv:
             for (U i = 0; i < count; ++i) {
                 float* history = data() + a.y + i * a.n;
-                for (U j = 1; j < a.n; ++j) history[j - 1] = history[j];
-                history[a.n - 1] = out[i];
-                float sum = 0;
-                for (U j = 0; j < a.n; ++j) sum += history[j] * fp32(w, i * a.n + j);
-                out[i] = silu(sum);
+                for (U t = 0; t < std::max(1u, a.tokens); ++t) {
+                    float& slot = out[t * count + i];
+                    for (U j = 1; j < a.n; ++j) history[j - 1] = history[j];
+                    history[a.n - 1] = slot;
+                    float sum = 0;
+                    for (U j = 0; j < a.n; ++j) sum += history[j] * fp32(w, i * a.n + j);
+                    slot = silu(sum);
+                }
             }
             break;
         case Op::L2:
@@ -609,13 +613,24 @@ struct State {
         bool joined = model.joined_q8 && b.q8_fast && count == 1;
         bool fused = b.fuse_decode && count == 1;
         bool split_attention = fused && attention_partials && (decoding || dump) && pos + 1 >= flash_decode_min_positions;
+        // Single-token projections occupy a compact view of the chunk-sized workspace.
+        U k = count == 1 ? packed_q + 2 * c.qdim() : this->k;
+        U v = count == 1 ? k + c.kvdim() : this->v;
+        U up = count == 1 ? gate + c.ff : this->up;
+        U z = count == 1 ? mixed + c.mixed() : this->z;
+        U beta = count == 1 ? z + c.linear_v() : this->beta;
+        U decay = count == 1 ? beta + c.linear_vh : this->decay;
         auto mv = [&](U out, U in, U w, U rows, U cols, bool finish_group = true, bool whole_plane = false) {
             U scales = model.joined_q8 && !whole_plane ? model.scale_offset(w) : 0;
             b.run(Op::Matvec, {.out=out, .x=in, .w=w, .n=cols, .scale_offset=scales}, rows, finish_group);
         };
         auto project = [&](U out, U in, U w, U rows, U cols, bool finish_group = true) {
             if (count == 1) mv(out, in, w, rows, cols, finish_group);
-            else b.run(Op::Matmul, {.out=out, .x=in, .w=w, .n=cols, .p=count}, rows);
+            else {
+                U scales = model.joined_q8 ? model.scale_offset(w) : 0;
+                b.run(Op::Matmul, {.out=out, .x=in, .w=w, .n=cols, .p=count, .scale_offset=scales},
+                      rows, finish_group);
+            }
         };
         auto rms = [&](U out, U in, U w, U rows, U cols) {
             b.run(Op::Norm, {.out=out, .x=in, .w=w, .n=cols, .p=1, .eps=c.eps}, rows);
@@ -623,10 +638,10 @@ struct State {
         auto residual_norm = [&](U w) {
             b.run(Op::ResidualNorm, {.out=norm, .x=x, .y=delta, .w=w, .n=c.dim, .eps=c.eps}, 1);
         };
-        auto rope = [&](U out, U heads, U t) {
-            U offset = (rope_slot + t) * half;
+        auto rope = [&](U out, U heads) {
+            U offset = rope_slot * half;
             b.run(Op::Rope, {.out=out, .x=cos + offset, .y=sin + offset,
-                            .n=c.rotary, .stride=c.head}, heads * half);
+                            .n=c.rotary, .p=count > 1 ? heads : 0, .stride=c.head}, count * heads * half);
         };
 
         for (U t = 0; t < count; ++t)
@@ -672,24 +687,28 @@ struct State {
                                      .stride=2 * c.head}, count * c.qdim());
                     rms(q, q, l.qnorm, count * c.heads, c.head);
                     rms(k, k, l.knorm, count * c.kv_heads, c.head);
-                    for (U t = 0; t < count; ++t) {
-                        rope(q + t * c.qdim(), c.heads, t);
-                        rope(k + t * c.kvdim(), c.kv_heads, t);
-                    }
+                    rope(q, c.heads);
+                    rope(k, c.kv_heads);
 
                     b.run(Op::Copy, {.out=key + pos * c.kvdim(), .x=k}, count * c.kvdim());
                     b.run(Op::Copy, {.out=value + pos * c.kvdim(), .x=v}, count * c.kvdim());
-                    for (U t = 0; t < count; ++t) {
-                        // K/V for the entire block are present, so cap each query at its own position.
-                        U causal = pos + t + 1;
-                        b.run(Op::Scores, {.out=scores, .x=q + t * c.qdim(), .y=key,
-                                           .n=c.head, .p=causal, .groups=groups, .stride=c.kvdim()},
-                              c.heads * causal);
-                        b.run(Op::Softmax, {.out=scores, .n=causal}, c.heads);
-                        b.run(Op::Context, {.out=att + t * c.qdim(), .x=scores, .y=value,
-                                            .n=c.head, .p=causal, .groups=groups, .stride=c.kvdim()}, c.qdim());
+                    if (count > 1 && b.fuse_decode && pos + count <= 512) {
+                        b.run(Op::AttentionStep, {.out=att, .x=q, .y=key, .n=c.head, .p=pos + 1,
+                                                  .groups=groups, .stride=c.kvdim(), .aux=c.heads,
+                                                  .tokens=count, .scratch0=value, .scratch1=attention_gate}, count * c.heads);
+                    } else {
+                        for (U t = 0; t < count; ++t) {
+                            // K/V for the entire block are present, so cap each query at its own position.
+                            U causal = pos + t + 1;
+                            b.run(Op::Scores, {.out=scores, .x=q + t * c.qdim(), .y=key,
+                                               .n=c.head, .p=causal, .groups=groups, .stride=c.kvdim()},
+                                  c.heads * causal);
+                            b.run(Op::Softmax, {.out=scores, .n=causal}, c.heads);
+                            b.run(Op::Context, {.out=att + t * c.qdim(), .x=scores, .y=value,
+                                                .n=c.head, .p=causal, .groups=groups, .stride=c.kvdim()}, c.qdim());
+                        }
+                        b.run(Op::SigmoidGate, {.out=att, .x=attention_gate}, count * c.qdim());
                     }
-                    b.run(Op::SigmoidGate, {.out=att, .x=attention_gate}, count * c.qdim());
                 }
                 project(delta, att, l.o, c.dim, c.qdim());
             } else {
@@ -711,9 +730,7 @@ struct State {
                                            .p=c.linear_vd, .groups=c.linear_vh / c.linear_kh, .stride=c.linear_k(),
                                            .aux=state, .scratch0=beta, .scratch1=l.log_a}, c.linear_v());
                 } else if (block_gdn && count > 1) {
-                    for (U t = 0; t < count; ++t)
-                        b.run(Op::Conv, {.out=mixed + t * c.mixed(), .y=conv_history,
-                                         .w=l.conv, .n=c.conv}, c.mixed());
+                    b.run(Op::Conv, {.out=mixed, .y=conv_history, .w=l.conv, .n=c.conv, .tokens=count}, c.mixed());
                     b.run(Op::L2, {.out=mixed, .n=c.linear_kd, .p=2 * c.linear_kh,
                                   .stride=c.mixed(), .eps=1e-6f}, count * 2 * c.linear_kh);
                     b.run(Op::Decay, {.out=delta_gate, .x=decay, .y=beta, .w=l.dt,
@@ -1118,8 +1135,8 @@ int main(int argc, char** argv) try {
     U context = static_cast<U>(options.prompt.size() + options.generate);
     if (!options.prefill_chunk || options.prefill_chunk > max_prefill_chunk)
         throw std::runtime_error("prefill chunk must be between 1 and 32");
-    if (options.prefill_chunk > 1 && model.c.quantized() && !model.c.int4())
-        throw std::runtime_error("chunked prefill currently supports BF16 and INT4 model files");
+    if (options.prefill_chunk > 1 && model.c.weight_format == WeightFormat::Q8)
+        throw std::runtime_error("chunked Q8 prefill requires planar Q8 weights");
     if (options.q8_gemv_packed &&
         (model.c.weight_format != WeightFormat::Q8 || (options.backend != "metal" && options.backend != "metal-step")))
         throw std::runtime_error("--q8-gemv-packed requires interleaved Q8 weights and a Metal backend");

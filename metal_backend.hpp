@@ -74,7 +74,8 @@ struct Metal {
                       : model.c.quantized() ? "matvec_q8" : "matvec_bf16",
             "rms_norm", "rope", "copy_values", "attention_scores", "softmax",
             "attention_context", "residual_add", "swiglu",
-            "sigmoid_gate", "delta_conv", "delta_l2", "delta_decay", "delta_recur", "matmul_bf16", "delta_recur_block",
+            "sigmoid_gate", "delta_conv", "delta_l2", "delta_decay", "delta_recur",
+            planar_q8 ? "matmul_q8_planar" : "matmul_bf16", "delta_recur_block",
             "mlp_gate_up_q8", "matvec_q8_split", "matvec_q8_planar_simd", "argmax_tiles", "argmax_finish",
             "matvec_bf16_simd", "topk_tiles", "topk_finish",
             "residual_norm", "attention_prep", "attention_step", "delta_conv_norm", "delta_recur_gates",
@@ -102,9 +103,10 @@ struct Metal {
                 if (pipes[i]->threadExecutionWidth() != 32 || pipes[i]->maxTotalThreadsPerThreadgroup() < 128)
                     throw std::runtime_error("GPU sampling requires four 32-lane SIMD groups");
             }
-            if ((i == size_t(Op::AttentionStep) || i == size_t(Op::AttentionSplit) || i == size_t(Op::AttentionMerge)) &&
+            if ((i == size_t(Op::AttentionStep) || i == size_t(Op::AttentionSplit) || i == size_t(Op::AttentionMerge) ||
+                 (i == size_t(Op::Matmul) && planar_q8)) &&
                 (pipes[i]->threadExecutionWidth() != 32 || pipes[i]->maxTotalThreadsPerThreadgroup() < 128))
-                throw std::runtime_error("fused attention requires four 32-lane SIMD groups");
+                throw std::runtime_error("fused attention and planar Q8 GEMM require four 32-lane SIMD groups");
             if (i == size_t(Op::DeltaGates) && pipes[i]->threadExecutionWidth() != 32)
                 throw std::runtime_error("fused GDN gates require 32-lane SIMD groups");
         }
@@ -353,7 +355,8 @@ struct Metal {
             encoder->dispatchThreadgroups(MTL::Size((count + rows_per_group - 1) / rows_per_group, 1, 1),
                                           MTL::Size(width * simdgroups, 1, 1));
         } else if (op == Op::Matmul) {
-            encoder->dispatchThreadgroups(MTL::Size((count + 15) / 16, (a.p + 7) / 8, 1),
+            U token_tile = planar_q8 ? 16 : 8;
+            encoder->dispatchThreadgroups(MTL::Size((count + 15) / 16, (a.p + token_tile - 1) / token_tile, 1),
                                           MTL::Size(128, 1, 1));
         } else if (op == Op::DeltaBlock) {
             if (width != 32) throw std::runtime_error("Gated DeltaNet block kernel requires 32 SIMD lanes");

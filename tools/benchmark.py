@@ -208,7 +208,7 @@ def main():
         parser.error("--decode-batch greater than 1 requires metal without per-token profiling")
     if args.gpu_top_k and (args.backend != "metal" or args.profile_decode):
         parser.error("--gpu-top-k requires metal without per-token profiling")
-    if args.fuse_decode and (not args.model or args.backend == "cpu" or args.prefill_chunk > 1):
+    if args.fuse_decode and (not args.model or args.backend == "cpu"):
         parser.error("--fuse-decode requires an explicit planar Q8 model and a Metal backend")
     if args.flash_decode and not args.fuse_decode:
         parser.error("--flash-decode requires --fuse-decode")
@@ -223,15 +223,15 @@ def main():
     if args.repeat < 1:
         parser.error("--repeat must be positive")
     q8_feature = args.q8_gemv_packed or args.q8_fused_mlp or args.q8_lm_head_split or args.q8_fast
-    if q8_feature and (args.backend == "cpu" or args.prefill_chunk > 1):
-        parser.error("Q8 Metal kernel options require a Metal backend and tokenwise prefill")
+    if q8_feature and args.backend == "cpu":
+        parser.error("Q8 Metal kernel options require a Metal backend")
     models = args.model or [Path("weights/qwen35-q8.bin")]
     if not args.model and args.bf16_gemv:
         models = [Path("weights/qwen35-bf16.bin")]
     elif not args.model and not q8_feature:
         models.insert(0, Path("weights/qwen35-bf16.bin"))
     if args.prefill_chunk > 1 and not args.model:
-        parser.error("select BF16 or INT4 weights explicitly with --model for chunked prefill")
+        parser.error("select BF16, planar Q8 or INT4 weights explicitly with --model for chunked prefill")
     if args.profile_decode and args.backend == "metal-step":
         parser.error("decode profiling uses cpu or metal")
     if args.profile_decode in ("budget", "budget-detail", "budget-kernels") and (
