@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -13,7 +14,9 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <poll.h>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -837,8 +840,9 @@ static U number(std::string_view arg) {
     return result;
 }
 
-template<class Backend>
-void infer(Backend& b, const Model& model, const State& s, const Options& o, U context) {
+template<class Backend, class Emit, class Cancel>
+bool infer(Backend& b, const Model& model, const State& s, const Options& o, U context,
+           Emit emit_token, Cancel cancelled, bool report_timing) {
     std::ofstream dump;
     if (o.logits) {
         dump.open(o.logits, std::ios::binary);
@@ -860,13 +864,14 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
     auto start = std::chrono::steady_clock::now();
     U token = o.prompt.front();
     U steps = context - (o.generate > 0 && !o.logits ? 1 : 0);
+    bool stopped = false;
     auto emit = [&](double ready_ms) {
         if (o.benchmark) token_ms.push_back(ready_ms);
-        std::cout << token << '\n';
-        return !o.benchmark && (token == o.eos || (model.c.vocab == 248320 && token == 248044));
+        emit_token(token);
+        stopped = !o.benchmark && (token == o.eos || (model.c.vocab == 248320 && token == 248044));
+        return stopped;
     };
-    bool done = false;
-    for (U pos = 0; pos < steps && !done;) {
+    for (U pos = 0; pos < steps && !stopped && !cancelled();) {
         if (o.runtime_stats) b.stats = pos < o.prompt.size() ? &prefill_stats : &decode_stats;
         if constexpr (requires { b.finish_encoding(); }) {
             if (o.decode_async && pos >= o.prompt.size()) {
@@ -888,7 +893,7 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
                     b.wait(pending.get());
                     U output = s.batch_tokens + (pos - static_cast<U>(o.prompt.size()) + 1) % 2;
                     token = std::bit_cast<U>(b.data()[output]);
-                    if (emit(o.benchmark ? elapsed_ms(start) : 0.0) || !next) break;
+                    if (emit(o.benchmark ? elapsed_ms(start) : 0.0) || !next || cancelled()) break;
                     // Keep the prepared step uncommitted until the previous token has passed EOS.
                     pending = std::move(next);
                     b.submit_async(pending.get());
@@ -900,9 +905,9 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
             U count = std::min(o.decode_batch, steps - pos);
             s.decode(b, model, token, pos, count, context, o.seed);
             double ready_ms = elapsed_ms(start);
-            for (U i = 1; i <= count && !done; ++i) {
+            for (U i = 1; i <= count && !stopped; ++i) {
                 token = std::bit_cast<U>(b.data()[s.batch_tokens + i]);
-                done = emit(ready_ms);
+                emit(ready_ms);
             }
             pos += count;
             continue;
@@ -936,7 +941,7 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
                 profile.wall_ms += std::chrono::duration<double, std::milli>(end - decode_start).count();
                 ++profile.steps;
             }
-            done = emit(o.benchmark ? elapsed_ms(start) : 0.0);
+            emit(o.benchmark ? elapsed_ms(start) : 0.0);
             if constexpr (requires { b.collect_budget(); }) {
                 if (b.profile && profile.budget) b.collect_budget();
             }
@@ -947,7 +952,7 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
         if (!dump) throw std::runtime_error("cannot finish logits output");
     }
     std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
-    std::cerr << o.backend << ": " << elapsed.count() << " s\n";
+    if (report_timing) std::cerr << o.backend << ": " << elapsed.count() << " s\n";
     if (!o.profile_decode.empty()) profile.print(o.backend == "metal");
     if (o.benchmark) {
         rusage usage{};
@@ -969,6 +974,12 @@ void infer(Backend& b, const Model& model, const State& s, const Options& o, U c
             std::cerr << (i ? "," : "") << token_ms[i];
         std::cerr << "]}\n";
     }
+    return stopped;
+}
+
+template<class Backend>
+void infer(Backend& b, const Model& model, const State& s, const Options& o, U context) {
+    infer(b, model, s, o, context, [](U token) { std::cout << token << '\n'; }, [] { return false; }, true);
 }
 
 #ifdef QWEN_METAL
@@ -1014,9 +1025,96 @@ static void benchmark_gemv(const Model& model, const Options& options) {
     stats.print(std::cout);
     std::cout << "}\n";
 }
+
+struct WorkerInput {
+    std::string buffered;
+
+    bool ready() const {
+        if (buffered.find('\n') != std::string::npos) return true;
+        pollfd input{STDIN_FILENO, POLLIN, 0};
+        int result;
+        do { result = poll(&input, 1, 0); } while (result < 0 && errno == EINTR);
+        if (result < 0) throw std::runtime_error("worker input poll failed");
+        return result > 0;
+    }
+
+    bool line(std::string& out) {
+        size_t end;
+        while ((end = buffered.find('\n')) == std::string::npos) {
+            char chunk[16384];
+            ssize_t size;
+            do { size = read(STDIN_FILENO, chunk, sizeof(chunk)); } while (size < 0 && errno == EINTR);
+            if (size < 0) throw std::runtime_error("worker input read failed");
+            if (size == 0) return false;
+            buffered.append(chunk, size);
+        }
+        out.assign(buffered, 0, end);
+        buffered.erase(0, end + 1);
+        return true;
+    }
+};
+
+static void run_worker(const Model& model, U capacity) {
+    if (capacity < 2 || capacity > model.c.context)
+        throw std::runtime_error("worker capacity exceeds the model context or is less than two tokens");
+    Options options;
+    options.backend = "metal";
+    options.gpu_top_k = 1;
+    if (model.c.weight_format != WeightFormat::Q8) options.prefill_chunk = max_prefill_chunk;
+    options.block_gdn = options.prefill_chunk > 1 && model.c.linear_kd == 128;
+    bool planar = model.c.planar_q8();
+    State state(model.c, capacity, options.prefill_chunk, false, options.block_gdn, false, 1, 1, 0, planar);
+    Metal backend(model, state.size, false, false, false, false, planar, true, false, false, planar, planar);
+
+    options.prompt = {0};
+    options.generate = 1;
+    infer(backend, model, state, options, 2, [](U) {}, [] { return false; }, false);
+    std::cout << "ready" << std::endl;
+
+    // One request line contains max_tokens, EOS, then prompt IDs. The caller can send
+    // a separate cancel line and must consume the terminal line before submitting more work.
+    WorkerInput input;
+    std::string line;
+    while (input.line(line)) {
+        if (line == "cancel") continue;  // Cancellation can race with natural completion.
+        std::istringstream request(line);
+        if (!(request >> options.generate >> options.eos) || options.generate == 0 || options.eos >= model.c.vocab)
+            throw std::runtime_error("invalid worker generation parameters");
+        options.prompt.clear();
+        std::string field;
+        while (request >> field) {
+            U token = number(field);
+            if (token >= model.c.vocab) throw std::runtime_error("worker token exceeds vocabulary");
+            options.prompt.push_back(token);
+        }
+        size_t context = options.prompt.size() + size_t(options.generate);
+        if (options.prompt.empty() || context > capacity)
+            throw std::runtime_error("worker request exceeds context or has an empty prompt");
+
+        bool cancelled = false;
+        auto check_cancel = [&] {
+            if (!input.ready()) return false;
+            if (input.line(line) && line != "cancel")
+                throw std::runtime_error("expected worker cancellation");
+            cancelled = true;
+            return true;
+        };
+        bool stopped = infer(backend, model, state, options, static_cast<U>(context),
+                             [](U token) { std::cout << token << std::endl; }, check_cancel, false);
+        std::cout << (cancelled ? "cancelled" : stopped ? "stop" : "length") << std::endl;
+    }
+}
 #endif
 
 int main(int argc, char** argv) try {
+    if (argc == 4 && std::string_view(argv[2]) == "--worker-context") {
+#ifdef QWEN_METAL
+        run_worker(Model(argv[1]), number(argv[3]));
+        return 0;
+#else
+        throw std::runtime_error("worker requires Metal");
+#endif
+    }
     if (argc < 3) {
         std::cerr << "usage: qwen MODEL [--backend cpu|metal|metal-step] [--generate N] "
                      "[--eos ID] [--logits FILE] [--benchmark] [--prefill-chunk N] [--gdn-block] [--gdn-single] "

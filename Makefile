@@ -1,9 +1,13 @@
 CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra -Wpedantic
 METAL_CPP ?= vendor/metal-cpp
+QWEN_PYTHON ?= python3
+SERVE_ARGS ?=
 
-.PHONY: all metal
+.PHONY: all metal serve
 all: build/qwen
 metal: build/qwen-metal
+serve: build/qwen-metal
+	"$(QWEN_PYTHON)" tools/serve.py $(SERVE_ARGS)
 
 build/qwen: qwen.cpp
 	mkdir -p build
