@@ -18,7 +18,7 @@
 在虚拟环境中执行以下命令。已有 `weights/hf35` 官方 checkpoint 时可跳过下载。
 
 ```sh
-python3 -m pip install numpy transformers tokenizers starlette uvicorn huggingface_hub
+python3 -m pip install numpy transformers tokenizers starlette uvicorn huggingface_hub "jsonschema>=4.18"
 hf download Qwen/Qwen3.5-0.8B --local-dir weights/hf35
 python3 tools/pack.py weights/hf35 weights/qwen35-q8-planar-joined-head4.bin --q8-planar-joined --int4-head
 make serve
@@ -56,7 +56,15 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
 | 采样 | 贪心解码，省略采样参数或使用 `temperature=0`、`top_p=1`、`n=1` |
 | 输出 | 默认 256 token，单次最多 1,024，支持 `stream=true` |
 
-**只支持文本消息。** 每次传入完整对话，角色限 `system`、`user`、`assistant`，`content` 为字符串。关闭客户端自动附带的 `tools`、`tool_choice`、`response_format` 和 `stop` 等参数，否则会收到 HTTP 400。需要工具调用的 Agent 可以自行执行工具，把结果整理成文本后再发给模型。
+### 工具调用
+
+支持 OpenAI Chat Completions 的 `tools` 函数定义、`tool_choice="auto"` 或 `"none"`。每次传入完整对话，消息内容为文本。暂不支持强制指定函数、`response_format` 和 `stop`。
+
+1. 在 `tools` 里声明函数名、说明和 JSON Schema 参数。工具定义也占用上下文，建议只提供当前任务需要的工具。
+2. 服务会在模型生成完整调用并通过参数校验后返回 `finish_reason="tool_calls"`。普通响应读取 `message.tool_calls`，SSE 读取 `delta.tool_calls`。调用不完整、工具名未知或参数校验失败时保留原文。
+3. 客户端按自己的权限策略执行工具。将原始 assistant 消息和每条 `{"role":"tool","tool_call_id":"对应的调用 ID","content":"结果文本"}` 追加到对话后再次请求。服务本身不执行工具。
+
+0.8B 模型可能选错工具或重复调用。对写文件和执行命令等操作应保留客户端审批。只需文本时省略 `tools`。
 
 ### Python 调用示例
 

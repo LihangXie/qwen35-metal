@@ -16,6 +16,11 @@ from tokenizers.decoders import DecodeStream
 from transformers import AutoTokenizer
 import uvicorn
 
+if __package__:
+    from .tool_calls import normalize_messages, normalize_tools, parse_calls, split_stream
+else:
+    from tool_calls import normalize_messages, normalize_tools, parse_calls, split_stream
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_WEIGHTS = ROOT / "weights/qwen35-q8-planar-joined-head4.bin"
@@ -105,7 +110,7 @@ class Completion:
                 raise APIError(f"Only {name}={supported} is supported")
         unknown = params.keys() - {
             "model", "messages", "max_tokens", "max_completion_tokens",
-            "temperature", "top_p", "n", "stream", "stream_options",
+            "temperature", "top_p", "n", "stream", "stream_options", "tools", "tool_choice",
         }
         if any(params[name] is not None for name in unknown):
             raise APIError("Unsupported request parameters", code="unsupported_parameter")
@@ -121,17 +126,14 @@ class Completion:
                 raise APIError("stream_options only supports include_usage with stream=true")
             self.include_usage = stream_options.get("include_usage", False)
 
-        messages = params.get("messages")
-        if not isinstance(messages, list) or not messages:
-            raise APIError("messages must be a nonempty array")
-        for message in messages:
-            if (not isinstance(message, dict)
-                    or message.get("role") not in ("system", "user", "assistant")
-                    or not isinstance(message.get("content"), str)):
-                raise APIError("Each message must have a system, user or assistant role and string content")
+        try:
+            tools, self.validators = normalize_tools(params.get("tools"), params.get("tool_choice"))
+            messages = normalize_messages(params.get("messages"))
+        except ValueError as exc:
+            raise APIError(str(exc)) from exc
         try:
             prompt = tokenizer.apply_chat_template(
-                [{"role": message["role"], "content": message["content"]} for message in messages],
+                messages, tools=tools or None,
                 tokenize=False, add_generation_prompt=True, enable_thinking=False,
             )
             self.prompt = tokenizer.encode(prompt, add_special_tokens=False, verbose=False)
@@ -264,6 +266,7 @@ class Service:
                 if reply.stream:
                     decoder = DecodeStream(skip_special_tokens=True)
                     emitted = 0
+                    pending = ""
                     await send({"type": "http.response.start", "status": 200, "headers": [
                         (b"content-type", b"text/event-stream; charset=utf-8"),
                         (b"cache-control", b"no-cache"),
@@ -280,6 +283,8 @@ class Service:
                     reply.output.append(token)
                     if reply.stream:
                         piece = decoder.step(self.tokenizer.backend_tokenizer, token)
+                        if reply.validators:
+                            piece, pending = split_stream(pending + (piece or ""))
                         if piece:
                             await event(send, reply.chunk({"content": piece}))
                             emitted += len(piece)
@@ -288,15 +293,25 @@ class Service:
                     await self.engine.cancel()
 
         text = self.tokenizer.decode(reply.output, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+        calls = []
+        if reply.validators and finish == "stop":
+            text, calls = parse_calls(text, reply.validators)
+            if calls:
+                finish = "tool_calls"
         if reply.stream:
             if emitted < len(text):
                 await event(send, reply.chunk({"content": text[emitted:]}))
+            if calls:
+                await event(send, reply.chunk({"tool_calls": [dict(index=i, **c) for i, c in enumerate(calls)]}))
             await event(send, reply.chunk({}, finish))
             if reply.include_usage:
                 await event(send, reply.chunk({}, usage=True))
             await event(send, "[DONE]", more=False)
         else:
-            choice = dict(index=0, message=dict(role="assistant", content=text), finish_reason=finish)
+            message = dict(role="assistant", content=text)
+            if calls:
+                message.update(content=text or None, tool_calls=calls)
+            choice = dict(index=0, message=message, finish_reason=finish)
             result = reply.envelope("chat.completion", choices=[choice], usage=reply.usage())
             await JSONResponse(result)(scope, receive, send)
         reply.status = 200
