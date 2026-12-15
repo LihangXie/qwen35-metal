@@ -18,6 +18,14 @@ BF16、planar Q8 和 INT4 prefill 可按 1～32 个 token 分块。planar Q8 在
 
 Decode 用单 token GEMV 和递推状态。planar Q8 对大矩阵按形状选择多行 SIMD kernel，小矩阵使用回退。P0-1 新增 `--bf16-gemv`，让对齐的大尺寸 BF16 GEMV 复用四行激活并在 SIMD 内规约。批量 decode 可把多步 greedy 生成编到同一命令缓冲，最后成批返回。
 
+## 默认服务路径
+
+`QW35TX03` 沿用 `QW35TX02` 的 joined planar Q8 布局，在末尾按 16 字节对齐追加从原始 BF16 嵌入独立量化的 INT4 输出矩阵。每 64 个权重占 32 字节，所有量化值之后是每组一个 FP32 scale。输入嵌入仍走 Q8。旧文件继续共享输入和输出矩阵。CPU、Metal、独立 GEMV 测试和 Transformers 验证都按文件头选择输出层。
+
+Metal 的单 token DeltaGates 在 key 维度为 128 时用固定长度局部数组保存衰减后的状态列，维持两次顺序归约并只写回最终状态。其他维度保留通用实现。实际寄存器分配由编译器决定。
+
+常驻 worker 对 planar Q8 开启异步解码，按配置上下文长度预留 RoPE 槽。GPU 执行当前步时 CPU 编码下一步，只有在当前步生成结果通过 EOS 和取消检查后才提交。CLI 可用 `--backend metal --q8-fast --fuse-decode --flash-decode --gpu-top-k 1 --decode-async --prefill-chunk 32 --gdn-block` 复现服务的主要优化设置。
+
 ## 静态执行与状态
 
 当前 arena 已有固定偏移、显式 KV/卷积/递推状态和权重映射。GPU 命令仍由每次前向编码，Metal 的 command buffer 和 encoder 仍按提交创建；激活 arena 还没有按生命周期全面复用。后续静态执行计划将在固定模型层序上预计算调用、形状和状态更新，使 prefill 与 decode 可独立选核，并保留 CPU 和逐算子路径。

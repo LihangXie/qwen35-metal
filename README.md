@@ -1,67 +1,114 @@
-# Qwen3.5-0.8B 文本推理
+# Qwen3.5-0.8B Metal
 
-在 Apple Silicon Mac 上运行 Qwen3.5-0.8B，供本机应用调用。
+在 Apple Silicon Mac 上运行 Qwen3.5-0.8B 文本模型。推理引擎使用 C++20 和 Metal，本机应用和 Agent 可以通过 OpenAI Chat Completions 接口调用，支持逐 token 流式输出。
 
-## 启动和停止
+默认使用 Q8 主体、Q8 输入嵌入和独立的 INT4 输出层，打包权重约 **945 MiB**。在 Apple M4 上，输入 1,024 token 时，首段文本延迟中位数为 **2.51 秒**，随后生成速度中位数为 **94.88 tok/s**。
 
-完成首次配置后，在项目目录运行 `make serve`。
+[快速启动](#快速启动) · [接入其他-agent](#接入其他-agent) · [M4 性能实测](#m4-性能实测) · [架构](ARCHITECTURE.md)
 
-**手动停止**时，切回启动服务的终端窗口，按 **Control + C**（`Ctrl+C`）。看到终端提示符重新出现，就可以关掉窗口。
+## 快速启动
 
-## 接入应用
-
-| 应用设置 | 填写内容 |
-|---|---|
-| 接口类型 | OpenAI 兼容 |
-| Base URL | `http://127.0.0.1:8000/v1` |
-| 模型名 | `qwen3.5-0.8b` |
-| API Key | 本机免认证。应用必填时可写 `local`。 |
-
-如果想确认服务是否已启动，可在另一个终端运行 `curl http://127.0.0.1:8000/health`。返回 `ready` 就可以开始调用。
+已完成配置时，在仓库根目录运行 `make serve`。保持终端运行，按 `Ctrl+C` 停止。依赖装在其他虚拟环境时，使用 `make serve QWEN_PYTHON=/path/to/venv/bin/python`。
 
 <details>
-<summary>首次配置与调用示例</summary>
+<summary>首次安装与旧版升级</summary>
 
-把 Apple [metal-cpp](https://developer.apple.com/metal/cpp/) 头文件放到 `vendor/metal-cpp`，或用 `METAL_CPP` 指定目录。安装 Python 依赖后，用 `hf` CLI 下载模型并打包。已有权重时可以跳过下载和打包。
+需要 macOS、Apple Silicon、支持 C++20 的 Xcode 命令行工具和 Python。将 Apple [metal-cpp](https://developer.apple.com/metal/cpp/) 头文件放到 `vendor/metal-cpp`，或用 `METAL_CPP` 指向包含 `Foundation/` 和 `Metal/` 的目录。Make 也能使用 `QWEN_PYTHON` 环境中 MLX 自带的头文件。
+
+在虚拟环境中执行以下命令。已有 `weights/hf35` 官方 checkpoint 时可跳过下载。
 
 ```sh
-python3 -m pip install transformers tokenizers starlette uvicorn
+python3 -m pip install numpy transformers tokenizers starlette uvicorn huggingface_hub
 hf download Qwen/Qwen3.5-0.8B --local-dir weights/hf35
-python3 tools/pack.py weights/hf35 weights/qwen35-q8-planar-joined.bin --q8-planar-joined
+python3 tools/pack.py weights/hf35 weights/qwen35-q8-planar-joined-head4.bin --q8-planar-joined --int4-head
 make serve
 ```
 
-如果依赖装在虚拟环境里，用 `make serve QWEN_PYTHON=/path/to/venv/bin/python` 启动。
+从旧版升级时，需要用上面的打包命令生成新文件。输入嵌入与输出层分别量化，默认权重文件比共享 Q8 矩阵多约 136 MiB，生成结果也可能变化。要继续使用已有全 Q8 权重，运行以下命令。
 
 ```sh
-curl http://127.0.0.1:8000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"qwen3.5-0.8b","messages":[{"role":"user","content":"用一句话解释统一内存"}],"max_tokens":64}'
+make serve SERVE_ARGS="--weights weights/qwen35-q8-planar-joined.bin"
 ```
 
-例如，`make serve SERVE_ARGS="--port 8080 --weights weights/qwen35-bf16.bin"` 会改用 BF16 权重并监听 8080。
+两种 planar Q8 配置都启用异步编码和单 token 融合解码。也可以用 `make serve SERVE_ARGS="--port 8080 --weights weights/qwen35-bf16.bin"` 选择已有 BF16 权重和其他端口。
 
-Python 应用可安装 `openai` 并把 `base_url` 指向本机。SDK 要求填写 `api_key`，可以传占位值。下例演示 SSE 流式输出，移除 `stream=True` 后可通过 `reply.choices[0].message.content` 读取完整文本。
+</details>
+
+在另一个终端检查服务状态。看到 `"status":"ready"` 后即可发送请求。
+
+```sh
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.5-0.8b","messages":[{"role":"user","content":"用一句话解释统一内存"}],"temperature":0,"max_tokens":64}'
+```
+
+## 接入其他 Agent
+
+适合让同一台 Mac 上的 Agent 把摘要、分类、翻译等纯文本任务交给本地模型。服务仅监听本机回环地址，拒绝带 `Origin` 的浏览器请求。远程或容器中的 `127.0.0.1` 指向它们自己的环境。
+
+| 客户端设置 | 值 |
+|---|---|
+| 接口 | OpenAI Chat Completions |
+| Base URL | `http://127.0.0.1:8000/v1` |
+| 模型名 | `qwen3.5-0.8b`，可通过 `GET /v1/models` 查询 |
+| API Key | 本机免认证，必填时写 `local` |
+| 采样 | 贪心解码，省略采样参数或使用 `temperature=0`、`top_p=1`、`n=1` |
+| 输出 | 默认 256 token，单次最多 1,024，支持 `stream=true` |
+
+**只支持文本消息。** 每次传入完整对话，角色限 `system`、`user`、`assistant`，`content` 为字符串。关闭客户端自动附带的 `tools`、`tool_choice`、`response_format` 和 `stop` 等参数，否则会收到 HTTP 400。需要工具调用的 Agent 可以自行执行工具，把结果整理成文本后再发给模型。
+
+### Python 调用示例
+
+在 Agent 的 Python 环境中安装 `openai`，给本地模型单独创建客户端，保留 Agent 原有的主模型设置。
 
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local")
-reply = client.chat.completions.create(
+local = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local", timeout=180)
+reply = local.chat.completions.create(
     model="qwen3.5-0.8b",
-    messages=[{"role": "user", "content": "用一句话解释统一内存"}],
+    messages=[
+        {"role": "system", "content": "用一句中文概括用户提供的文本。"},
+        {"role": "user", "content": "推理服务已启动，健康检查通过，正在等待第一个请求。"},
+    ],
+    temperature=0,
     max_tokens=64,
-    stream=True,
 )
-for chunk in reply:
-    print(chunk.choices[0].delta.content or "", end="", flush=True)
+print(reply.choices[0].message.content)
 ```
 
-每次请求传入完整的文本 `messages`。生成使用贪心解码，可显式传 `temperature=0`。默认上下文为 4096 token，默认最多生成 256 token，单次最多 1024 token。
+如需流式输出，给上面的 `create` 添加 `stream=True`，并将最后一行替换为以下循环。
 
-服务一次处理一个请求，默认允许四个请求等待，队列满时返回 `429`。可用 `--queue-size` 调整。
+```python
+for chunk in reply:
+    if chunk.choices:
+        print(chunk.choices[0].delta.content or "", end="", flush=True)
+```
 
-</details>
+默认上下文为 4,096 token，包含聊天模板、全部历史和预留输出。超出时会返回 `context_length_exceeded`，可缩短历史或减小 `max_tokens`。服务串行推理，默认允许四个请求等待。队列满时返回 HTTP 429，客户端可退避重试。用 `--queue-size` 调整等待数量。
+
+## M4 性能实测
+
+2026-12-15，Apple M4，预热后通过本机 HTTP SSE 测量。前四行使用默认 4,096 上下文，每组运行三次，表中为中位数。最后一行临时开启 8,192 上下文，仅测一次。
+
+| 输入 token | 输出 token | 首段文本延迟 | 生成速度 | 整次请求 |
+|---:|---:|---:|---:|---:|
+| 128 | 256 | 0.17 s | 92.36 tok/s | 2.94 s |
+| 1,024 | 256 | 2.51 s | 94.88 tok/s | 5.20 s |
+| 2,048 | 256 | 8.76 s | 86.73 tok/s | 11.69 s |
+| 3,840 | 256 | 28.49 s | 74.93 tok/s | 31.87 s |
+| 7,168 | 1,024 | 97.17 s | 54.01 tok/s | 116.11 s |
+
+生成速度只计算首尾非空文本片段之间的时间。长输入的等待主要发生在首段文本返回之前，Agent 应按整次请求耗时设置超时。此次 API 测试未达到持续 100 tok/s。
+
+启动服务后，在另一个终端运行以下命令复现默认窗口测试。
+
+```sh
+python3 tools/benchmark_api.py --output build/api-4k.json
+```
+
+[测试方法与 8K 复现命令](BENCHMARK.md) · [13 次请求原始记录](benchmarks/results/api-q8-head4-m4.json)
 
 <details>
 <summary>命令行、验收与引擎实现</summary>
