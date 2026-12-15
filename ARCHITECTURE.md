@@ -28,6 +28,12 @@ Metal 的单 token DeltaGates 在 key 维度为 128 时用固定长度局部数�
 
 常驻 worker 对 planar Q8 开启异步解码，按配置上下文长度预留 RoPE 槽。GPU 执行当前步时 CPU 编码下一步，只有在当前步生成结果通过 EOS 和取消检查后才提交。CLI 可用 `--backend metal --q8-fast --fuse-decode --flash-decode --gpu-top-k 1 --decode-async --prefill-chunk 32 --gdn-block` 复现服务的主要优化设置。
 
+## 跨请求状态
+
+每个 worker 保留最近一条 prompt 的 token ID 和有界快照。KV 按 worker 容量固定层间距，匹配位置之前的行原地保留。卷积历史和 GDN 递推矩阵会被原地覆盖，因此在已完成的块边界复制到主机内存。优先保留首个 EOS 所在消息末尾向下取整的块边界、最后一个待重算块之前的位置，以及少量中间点。默认最多四份快照。启用缓存后，本机客户端之间可能共享匹配的前缀和命中计数，需要隔离时关闭缓存或使用独立服务进程。
+
+每次请求用完整 token ID 比对公共前缀，恢复不超过该前缀且严格早于输入末尾的最新快照。丢弃更晚的快照，按绝对位置写入后续 KV。即使完全命中，也会重新计算最后 1～32 个 token 来生成 logits。缓存不包含 decode 中的生成结果，下一轮由聊天模板重新编码。断连时只复用已提交完成的 prefill 快照。
+
 ## 静态执行与状态
 
 当前 arena 已有固定偏移、显式 KV/卷积/递推状态和权重映射。GPU 命令仍由每次前向编码，Metal 的 command buffer 和 encoder 仍按提交创建；激活 arena 还没有按生命周期全面复用。后续静态执行计划将在固定模型层序上预计算调用、形状和状态更新，使 prefill 与 decode 可独立选核，并保留 CPU 和逐算子路径。

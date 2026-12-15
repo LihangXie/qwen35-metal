@@ -23,3 +23,4 @@
 | [016](../../OPTIMIZATION.md#本次-p0-1) | BF16 多行 SIMD GEMV 与 Metal 计量 |
 | [017](017-metal-int4-group64.md) | INT4 Group 64 CPU、GEMV 和 tiled GEMM |
 | [018](018-metal-prefill.md) | Metal 分块注意力、Q8 GEMM 与 prefill 算子计时 |
+| [019](019-worker-prefix-cache.md) | 固定 KV 层间距与 GDN、卷积状态快照 |

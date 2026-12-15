@@ -867,16 +867,53 @@ static U number(std::string_view arg) {
     return result;
 }
 
+// A single prompt lineage owns the worker's KV arena. KV rows below a
+// checkpoint are immutable. Only the destructive GDN/conv state needs a copy.
+struct PrefixCache {
+    struct Snapshot { U pos; std::vector<float> state; };
+    U slots, anchor = 0, tail = 0, stride = 0, hits = 0;
+    std::vector<U> prompt;
+    std::vector<Snapshot> saved;
+
+    U restore(const Options& o, float* history) {
+        if (!slots) return 0;
+        auto end = std::mismatch(prompt.begin(), prompt.end(), o.prompt.begin(), o.prompt.end()).first;
+        // Recompute the final chunk for logits, keeping chunk boundaries identical.
+        U chunk = o.prefill_chunk;
+        tail = (U(o.prompt.size()) - 1) / chunk * chunk;
+        U limit = std::min(tail, U(end - prompt.begin()));
+        while (!saved.empty() && saved.back().pos > limit) saved.pop_back();
+        prompt = o.prompt;
+        auto eos = std::find(prompt.begin(), prompt.end(), o.eos);
+        anchor = eos == prompt.end() ? 0 : U(eos - prompt.begin() + 1) / chunk * chunk;
+        stride = std::max(256u, (tail / 3 / chunk + 1) * chunk);
+        hits = saved.empty() ? 0 : saved.back().pos;
+        if (hits) std::copy(saved.back().state.begin(), saved.back().state.end(), history);
+        return hits;
+    }
+
+    void save(U pos, const State& s, const float* arena) {
+        if (!slots || pos > tail || (pos != anchor && pos != tail && pos % stride)) return;
+        if (saved.size() == slots) {
+            auto victim = saved.begin();
+            if (slots > 1 && victim->pos == anchor) ++victim;
+            saved.erase(victim);
+        }
+        saved.push_back({pos, std::vector<float>(arena + s.history, arena + s.size)});
+    }
+};
+
 template<class Backend, class Emit, class Cancel>
 bool infer(Backend& b, const Model& model, const State& s, const Options& o, U context,
-           Emit emit_token, Cancel cancelled, bool report_timing) {
+           Emit emit_token, Cancel cancelled, bool report_timing, PrefixCache* cache = nullptr) {
     std::ofstream dump;
     if (o.logits) {
         dump.open(o.logits, std::ios::binary);
         if (!dump) throw std::runtime_error("cannot open logits output");
     }
     auto reset = [&] { std::fill(b.data() + s.history, b.data() + s.size, 0.0f); };
-    reset();
+    U restored = cache ? cache->restore(o, b.data() + s.history) : 0;
+    if (!restored) reset();
     std::vector<double> token_ms;
     DecodeProfile prefill_profile{.per_op=false, .budget=true, .mode="budget-kernels"};
     DecodeProfile profile{.per_op=o.profile_decode == "ops", .budget=is_budget_profile(o.profile_decode),
@@ -891,7 +928,7 @@ bool infer(Backend& b, const Model& model, const State& s, const Options& o, U c
     double prefill_to_logits_ms = 0;
     auto start = std::chrono::steady_clock::now();
     U token = o.prompt.front();
-    U steps = context - (o.generate > 0 && !o.logits ? 1 : 0);
+    U steps = U(o.prompt.size()) + o.generate - (o.generate > 0 && !o.logits ? 1 : 0);
     bool stopped = false;
     auto emit = [&](double ready_ms) {
         if (o.benchmark) token_ms.push_back(ready_ms);
@@ -899,7 +936,7 @@ bool infer(Backend& b, const Model& model, const State& s, const Options& o, U c
         stopped = !o.benchmark && (token == o.eos || (model.c.vocab == 248320 && token == 248044));
         return stopped;
     };
-    for (U pos = 0; pos < steps && !stopped && !cancelled();) {
+    for (U pos = restored; pos < steps && !stopped && !cancelled();) {
         if (o.runtime_stats) b.stats = pos < o.prompt.size() ? &prefill_stats : &decode_stats;
         if constexpr (requires { b.finish_encoding(); }) {
             if (o.decode_async && pos >= o.prompt.size()) {
@@ -951,6 +988,7 @@ bool infer(Backend& b, const Model& model, const State& s, const Options& o, U c
         auto decode_start = b.profile ? Clock::now() : Clock::time_point{};
         s.forward(b, model, tokens, pos, context, last_prompt || o.logits, o.logits != nullptr,
                   sample_out, o.seed, pos >= o.prompt.size());
+        if (cache && !last_prompt) cache->save(next, s, b.data());
         if (measure_prefill) {
             prefill_profile.wall_ms += elapsed_ms(decode_start);
             prefill_profile.steps += U(tokens.size());
@@ -1091,7 +1129,9 @@ struct WorkerInput {
     }
 };
 
-static void run_worker(const Model& model, U capacity) {
+static void run_worker(const Model& model, U capacity, U slots, bool metrics) {
+    if (slots > 8) throw std::runtime_error("prefix cache supports at most 8 snapshots");
+    PrefixCache cache{.slots=slots};
     if (capacity < 2 || capacity > model.c.context)
         throw std::runtime_error("worker capacity exceeds the model context or is less than two tokens");
     Options options;
@@ -1108,7 +1148,7 @@ static void run_worker(const Model& model, U capacity) {
 
     options.prompt = {0};
     options.generate = 1;
-    infer(backend, model, state, options, 2, [](U) {}, [] { return false; }, false);
+    infer(backend, model, state, options, capacity, [](U) {}, [] { return false; }, false);
     std::cout << "ready" << std::endl;
 
     // One request line contains max_tokens, EOS, then prompt IDs. The caller can send
@@ -1139,17 +1179,26 @@ static void run_worker(const Model& model, U capacity) {
             cancelled = true;
             return true;
         };
-        bool stopped = infer(backend, model, state, options, static_cast<U>(context),
-                             [](U token) { std::cout << token << std::endl; }, check_cancel, false);
+        auto start = Clock::now();
+        bool first = true;
+        auto output = [&](U token) {
+            if (first && metrics)
+                std::cout << "prefill " << cache.hits << ' ' << elapsed_ms(start) << '\n';
+            first = false;
+            std::cout << token << std::endl;
+        };
+        // Keep the per-layer KV stride fixed across different request lengths.
+        bool stopped = infer(backend, model, state, options, capacity, output, check_cancel, false, &cache);
         std::cout << (cancelled ? "cancelled" : stopped ? "stop" : "length") << std::endl;
     }
 }
 #endif
 
 int main(int argc, char** argv) try {
-    if (argc == 4 && std::string_view(argv[2]) == "--worker-context") {
+    if ((argc == 4 || (argc == 6 && std::string_view(argv[4]) == "--prefix-cache-slots")) &&
+        std::string_view(argv[2]) == "--worker-context") {
 #ifdef QWEN_METAL
-        run_worker(Model(argv[1]), number(argv[3]));
+        run_worker(Model(argv[1]), number(argv[3]), argc == 6 ? number(argv[5]) : 0, argc == 6);
         return 0;
 #else
         throw std::runtime_error("worker requires Metal");
