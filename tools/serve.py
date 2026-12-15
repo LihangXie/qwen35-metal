@@ -18,6 +18,7 @@ import uvicorn
 
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_WEIGHTS = ROOT / "weights/qwen35-q8-planar-joined-head4.bin"
 MAX_BODY = 256 * 1024
 MAX_OUTPUT = 1024
 TERMINAL = {b"stop\n", b"length\n", b"cancelled\n"}
@@ -326,7 +327,7 @@ async def serve(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, default=ROOT / "weights/hf35")
-    parser.add_argument("--weights", type=Path, default=ROOT / "weights/qwen35-q8-planar-joined.bin")
+    parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
     parser.add_argument("--binary", type=Path, default=ROOT / "build/qwen-metal")
     parser.add_argument("--model-id", default="qwen3.5-0.8b")
     parser.add_argument("--port", type=int, default=8000)
@@ -335,6 +336,9 @@ def main():
     args = parser.parse_args()
     if not (1 <= args.port <= 65535 and args.context >= 2 and args.queue_size >= 0 and args.model_id):
         parser.error("Expected a valid port, context >= 2, nonnegative queue size and a model ID")
+    if args.weights == DEFAULT_WEIGHTS and not args.weights.is_file():
+        parser.error("Missing default weights. Run tools/pack.py with --q8-planar-joined --int4-head "
+                     "as shown in README.md, or select an existing file with --weights.")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     try:
         asyncio.run(serve(args))

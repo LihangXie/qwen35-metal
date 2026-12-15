@@ -1074,7 +1074,10 @@ static void run_worker(const Model& model, U capacity) {
     if (model.c.weight_format != WeightFormat::Q8) options.prefill_chunk = max_prefill_chunk;
     options.block_gdn = options.prefill_chunk > 1 && model.c.linear_kd == 128;
     bool planar = model.c.planar_q8();
-    State state(model.c, capacity, options.prefill_chunk, false, options.block_gdn, false, 1, 1, 0, planar);
+    options.decode_async = planar;
+    // The worker reuses one arena. Reserve distinct RoPE positions for any legal request.
+    State state(model.c, capacity, options.prefill_chunk, false, options.block_gdn, false, 1, 1,
+                options.decode_async ? capacity : 0, planar);
     Metal backend(model, state.size, false, false, false, false, planar, true, false, false, planar, planar);
 
     options.prompt = {0};
