@@ -235,7 +235,7 @@ struct DecodeProfile {
     bool detailed_budget() const { return budget && mode != "budget"; }
     bool kernel_passes() const { return mode == "budget-kernels"; }
 
-    void print(bool metal) const {
+    void print(bool metal, bool prefill = false) const {
         constexpr const char* names[] = {
             "embed", "gemv", "norm", "rope", "copy", "scores", "softmax", "context",
             "add", "swiglu", "sigmoid_gate", "conv", "l2", "decay", "delta", "gemm", "delta_block", "fused_mlp", "split_gemv", "planar_simd_gemv", "argmax_tiles", "argmax_finish", "bf16_simd_gemv", "topk_tiles", "topk_finish",
@@ -244,13 +244,13 @@ struct DecodeProfile {
         };
         static_assert(std::size(names) == size_t(Op::Count));
         const char* timing = budget ? "gpu_compute_pass_counters" : metal ? "gpu_command_buffer" : "cpu_clock";
-        std::cerr << "PROFILE {\"timing\":\"" << timing << "\",\"mode\":\"" << mode
+        std::cerr << (prefill ? "PREFILL_PROFILE " : "PROFILE ") << "{\"timing\":\"" << timing << "\",\"mode\":\"" << mode
                   << "\",\"steps\":" << steps << ",\"wall_ms\":" << wall_ms
                   << ",\"lm_head_ms\":" << lm_head_ms << ",\"argmax_ms\":" << argmax_ms;
         if (budget) {
             double other_ms = gpu_ms - lm_head_ms - body_gemv_ms;
             std::cerr << ",\"gpu_ms\":" << gpu_ms << ",\"host_ms\":" << wall_ms - gpu_ms
-                      << ",\"body_gemv_ms\":" << body_gemv_ms << ",\"gpu_other_ms\":" << other_ms
+                      << (prefill ? ",\"body_projection_ms\":" : ",\"body_gemv_ms\":") << body_gemv_ms << ",\"gpu_other_ms\":" << other_ms
                       << ",\"counter_read_ms\":" << counter_read_ms;
             if (detailed_budget())
                 std::cerr << ",\"gdn_ms\":" << gdn_ms << ",\"full_attention_ms\":" << attention_ms
@@ -536,7 +536,7 @@ struct State {
     U x, norm, q, k, v, att, delta, gate, up, cos, sin, scores, keys, values, logits, size;
     U packed_q, attention_gate, mixed, z, beta, decay, delta_gate, history, recurrent;
     U batch_tokens = 0, argmax_tiles = 0;
-    U attention_partials = 0;
+    U attention_partials = 0, partial_queries = 1;
     U gpu_top_k;
     bool block_gdn, single_gdn;
     std::vector<float> inv_freq;
@@ -572,7 +572,9 @@ struct State {
         keys = alloc(cache); values = alloc(cache);
         if (flash_decode && full_count && context >= flash_decode_min_positions) {
             size_t tiles = (context + attention_tile_positions - 1) / attention_tile_positions;
-            attention_partials = alloc(tiles * c.heads * (c.head + 2));
+            // Bound the shared split/merge workspace even at the maximum context.
+            partial_queries = std::min(chunk, U(4096 / tiles));
+            attention_partials = alloc(tiles * partial_queries * c.heads * (c.head + 2));
         }
         logits = alloc(size_t(c.vocab) * (dump ? chunk : 1));
         history = alloc(size_t(c.layers - full_count) * c.mixed() * c.conv);
@@ -625,7 +627,8 @@ struct State {
         U count = static_cast<U>(tokens.size()), half = c.rotary / 2;
         bool joined = model.joined_q8 && b.q8_fast && count == 1;
         bool fused = b.fuse_decode && count == 1;
-        bool split_attention = fused && attention_partials && (decoding || dump) && pos + 1 >= flash_decode_min_positions;
+        bool split_attention = fused && attention_partials && pos + 1 >= flash_decode_min_positions &&
+                               (decoding || dump || pos >= 512);
         // Single-token projections occupy a compact view of the chunk-sized workspace.
         U k = count == 1 ? packed_q + 2 * c.qdim() : this->k;
         U v = count == 1 ? k + c.kvdim() : this->v;
@@ -705,7 +708,20 @@ struct State {
 
                     b.run(Op::Copy, {.out=key + pos * c.kvdim(), .x=k}, count * c.kvdim());
                     b.run(Op::Copy, {.out=value + pos * c.kvdim(), .x=v}, count * c.kvdim());
-                    if (count > 1 && b.fuse_decode && pos + count <= 512) {
+                    // Always tile full chunks. Short tails can use the single-pass kernel.
+                    if (count > 1 && b.fuse_decode && attention_partials &&
+                        (pos + count > 512 || count == max_prefill_chunk)) {
+                        for (U t = 0; t < count; t += partial_queries) {
+                            U rows = std::min(partial_queries, count - t);
+                            U tiles = (pos + t + rows + attention_tile_positions - 1) / attention_tile_positions;
+                            b.run(Op::AttentionSplit, {.out=attention_partials, .x=q + t * c.qdim(), .y=key,
+                                  .n=c.head, .p=pos + t + 1, .groups=groups, .stride=c.kvdim(), .aux=tiles,
+                                  .tokens=c.heads, .scratch0=value}, rows * c.heads * tiles);
+                            b.run(Op::AttentionMerge, {.out=att + t * c.qdim(), .x=attention_partials,
+                                  .y=attention_gate + t * c.qdim(), .n=c.head, .p=tiles, .tokens=c.heads},
+                                  rows * c.heads);
+                        }
+                    } else if (count > 1 && b.fuse_decode && pos + count <= 512) {
                         b.run(Op::AttentionStep, {.out=att, .x=q, .y=key, .n=c.head, .p=pos + 1,
                                                   .groups=groups, .stride=c.kvdim(), .aux=c.heads,
                                                   .tokens=count, .scratch0=value, .scratch1=attention_gate}, count * c.heads);
@@ -824,6 +840,7 @@ struct Options {
     const char* logits = nullptr;
     bool benchmark = false;
     std::string_view profile_decode;
+    bool profile_prefill = false;
     bool block_gdn = false;
     bool single_gdn = false;
     bool q8_gemv_packed = false;
@@ -861,6 +878,7 @@ bool infer(Backend& b, const Model& model, const State& s, const Options& o, U c
     auto reset = [&] { std::fill(b.data() + s.history, b.data() + s.size, 0.0f); };
     reset();
     std::vector<double> token_ms;
+    DecodeProfile prefill_profile{.per_op=false, .budget=true, .mode="budget-kernels"};
     DecodeProfile profile{.per_op=o.profile_decode == "ops", .budget=is_budget_profile(o.profile_decode),
                           .mode=o.profile_decode};
     if (o.benchmark) {
@@ -928,10 +946,17 @@ bool infer(Backend& b, const Model& model, const State& s, const Options& o, U c
         U next = pos + static_cast<U>(tokens.size());
         bool last_prompt = next >= o.prompt.size();
         U sample_out = o.gpu_top_k && last_prompt ? s.batch_tokens : 0;
-        b.profile = !o.profile_decode.empty() && pos >= o.prompt.size() ? &profile : nullptr;
+        bool measure_prefill = o.profile_prefill && pos < o.prompt.size();
+        b.profile = measure_prefill ? &prefill_profile : !o.profile_decode.empty() && pos >= o.prompt.size() ? &profile : nullptr;
         auto decode_start = b.profile ? Clock::now() : Clock::time_point{};
         s.forward(b, model, tokens, pos, context, last_prompt || o.logits, o.logits != nullptr,
                   sample_out, o.seed, pos >= o.prompt.size());
+        if (measure_prefill) {
+            prefill_profile.wall_ms += elapsed_ms(decode_start);
+            prefill_profile.steps += U(tokens.size());
+            if constexpr (requires { b.collect_budget(); }) b.collect_budget();
+            b.profile = nullptr;
+        }
         if (o.benchmark && pos < o.prompt.size() && next == o.prompt.size())
             prefill_to_logits_ms = elapsed_ms(start);
         pos = next;
@@ -963,6 +988,7 @@ bool infer(Backend& b, const Model& model, const State& s, const Options& o, U c
     }
     std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
     if (report_timing) std::cerr << o.backend << ": " << elapsed.count() << " s\n";
+    if (o.profile_prefill) prefill_profile.print(true, true);
     if (!o.profile_decode.empty()) profile.print(o.backend == "metal");
     if (o.benchmark) {
         rusage usage{};
@@ -1135,7 +1161,7 @@ int main(int argc, char** argv) try {
                      "[--gemv-bench head|gate|down] [--gemv-repeat N] "
                      "[--q8-gemv-packed] [--q8-fused-mlp] [--q8-lm-head-split] [--q8-fast] [--bf16-gemv] [--decode-batch N] [--runtime-stats] "
                      "[--fuse-decode] [--flash-decode] [--decode-async] [--gpu-top-k N] [--seed N] "
-                     "[--profile-decode stages|ops|budget|budget-detail|budget-kernels] TOKEN...\n";
+                     "[--profile-prefill] [--profile-decode stages|ops|budget|budget-detail|budget-kernels] TOKEN...\n";
         return 2;
     }
     Options options;
@@ -1171,6 +1197,10 @@ int main(int argc, char** argv) try {
         }
         if (arg == "--bf16-gemv") {
             options.bf16_gemv = true;
+            continue;
+        }
+        if (arg == "--profile-prefill") {
+            options.profile_prefill = true;
             continue;
         }
         if (arg == "--runtime-stats") {
@@ -1217,6 +1247,8 @@ int main(int argc, char** argv) try {
     if (options.bf16_gemv && (model.c.quantized() ||
         (options.backend != "metal" && options.backend != "metal-step")))
         throw std::runtime_error("--bf16-gemv requires BF16 weights and a Metal backend");
+    if (options.profile_prefill && (!options.benchmark || options.backend != "metal"))
+        throw std::runtime_error("--profile-prefill requires --benchmark --backend metal");
     if (options.runtime_stats && (!options.benchmark ||
         (options.backend != "metal" && options.backend != "metal-step")))
         throw std::runtime_error("--runtime-stats requires a Metal backend and --benchmark");
@@ -1298,7 +1330,7 @@ int main(int argc, char** argv) try {
         Metal backend(model, state.size, options.backend == "metal-step",
                       options.q8_gemv_packed, options.q8_fused_mlp, options.q8_lm_head_split, options.q8_fast,
                       argmax, options.bf16_gemv, options.gpu_top_k > 1, options.fuse_decode, options.flash_decode);
-        if (is_budget_profile(options.profile_decode)) backend.init_budget();
+        if (options.profile_prefill || is_budget_profile(options.profile_decode)) backend.init_budget();
         infer(backend, model, state, options, context);
 #endif
     } else {

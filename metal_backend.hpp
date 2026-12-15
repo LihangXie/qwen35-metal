@@ -26,13 +26,13 @@ struct Metal {
     bool int4;
     U tied_weight, tied_bits;
     U output_head;
-    NS::SharedPtr<MTL::ComputePipelineState> int4_head_pipe;
+    NS::SharedPtr<MTL::ComputePipelineState> int4_head_pipe, chunk32_pipe, chunk8_pipe, tile8_pipe;
     RuntimeStats* stats = nullptr;
     Clock::time_point encoding_start{};
     DecodeProfile* profile = nullptr;
     bool lm_head = false;
     enum class Pass { Other, BodyGemv, Head, Gdn, Attention, Misc };
-    static constexpr size_t max_timed_passes = 512;
+    static constexpr size_t max_timed_passes = 2048;
     NS::SharedPtr<MTL::CounterSampleBuffer> timestamps;
     std::array<Pass, max_timed_passes> timed_passes{};
     std::array<Op, max_timed_passes> timed_ops{};
@@ -71,6 +71,28 @@ struct Metal {
         NS::Error* error = nullptr;
         auto library = NS::TransferPtr(device->newLibrary(string(metal_source), options.get(), &error));
         if (!library) fail("Metal shader compilation failed", error);
+        if (planar_q8) {
+            auto function = NS::TransferPtr(library->newFunction(string("matmul_q8_chunk32")));
+            if (!function) throw std::runtime_error("missing Q8 chunk32 shader");
+            chunk32_pipe = NS::TransferPtr(device->newComputePipelineState(function.get(), &error));
+            if (!chunk32_pipe) fail("Q8 chunk32 pipeline", error);
+            if (chunk32_pipe->threadExecutionWidth() != 32)
+                throw std::runtime_error("Q8 chunk32 requires 32-lane SIMD groups");
+            function = NS::TransferPtr(library->newFunction(string("matmul_q8_chunk8")));
+            if (!function) throw std::runtime_error("missing Q8 chunk8 shader");
+            chunk8_pipe = NS::TransferPtr(device->newComputePipelineState(function.get(), &error));
+            if (!chunk8_pipe) fail("Q8 chunk8 pipeline", error);
+            if (chunk8_pipe->threadExecutionWidth() != 32)
+                throw std::runtime_error("Q8 chunk8 requires 32-lane SIMD groups");
+        }
+        if (flash_decode) {
+            auto function = NS::TransferPtr(library->newFunction(string("attention_tile8")));
+            if (!function) throw std::runtime_error("missing tiled attention shader");
+            tile8_pipe = NS::TransferPtr(device->newComputePipelineState(function.get(), &error));
+            if (!tile8_pipe) fail("tiled attention pipeline", error);
+            if (tile8_pipe->threadExecutionWidth() != 32 || tile8_pipe->maxTotalThreadsPerThreadgroup() < 128)
+                throw std::runtime_error("tiled attention requires four 32-lane SIMD groups");
+        }
         if (output_head != tied_weight) {
             auto function = NS::TransferPtr(library->newFunction(string("matvec_group64")));
             if (!function) throw std::runtime_error("missing INT4 output shader");
@@ -277,7 +299,7 @@ struct Metal {
         if (!timed_pass_count || !data ||
             data->length() != 2 * timed_pass_count * sizeof(MTL::CounterResultTimestamp) ||
             cpu_after <= cpu_before || gpu_after <= gpu_before)
-            throw std::runtime_error("cannot resolve Metal decode timestamp counters");
+            throw std::runtime_error("cannot resolve Metal timestamp counters");
         // The bundled metal-cpp NSData wrapper lacks the immutable bytes accessor.
         auto bytes = reinterpret_cast<const void* (*)(const void*, SEL)>(objc_msgSend);
         auto* samples = static_cast<const MTL::CounterResultTimestamp*>(bytes(data, sel_registerName("bytes")));
@@ -286,7 +308,7 @@ struct Metal {
         for (size_t i = 0; i < timed_pass_count; ++i) {
             const auto start = samples[2 * i].timestamp, end = samples[2 * i + 1].timestamp;
             if (start < previous_end || end <= start || end > gpu_after)
-                throw std::runtime_error("invalid Metal decode timestamp sample");
+                throw std::runtime_error("invalid Metal timestamp sample");
             previous_end = end;
             double ms = double(end - start) * ms_per_tick;
             switch (timed_passes[i]) {
@@ -310,7 +332,7 @@ struct Metal {
 
     Pass profile_pass(Op op) const {
         if (lm_head) return Pass::Head;
-        if (op == Op::Matvec || op == Op::SplitMatvec || op == Op::PlanarSimdMatvec)
+        if (op == Op::Matmul || op == Op::Matvec || op == Op::SplitMatvec || op == Op::PlanarSimdMatvec)
             return Pass::BodyGemv;
         if (!profile->detailed_budget()) return Pass::Other;
         switch (op) {
@@ -346,6 +368,13 @@ struct Metal {
             }
         }
         auto* pipeline = int4_head ? int4_head_pipe.get() : pipes[size_t(op)].get();
+        bool tiled = op == Op::Matmul && planar_q8 && (a.p == 32 || a.p <= 8) && count % 16 == 0;
+        if (tiled) pipeline = a.p == 32 ? chunk32_pipe.get() : chunk8_pipe.get();
+        if (op == Op::AttentionSplit && a.tokens && (a.p - 1) % 8 == 0 && a.n % 8 == 0 &&
+            count % (8 * a.tokens * a.aux) == 0) {
+            pipeline = tile8_pipe.get();
+            count /= 8;
+        }
         a.count = count;
         if (int4 && (op == Op::Embed || op == Op::Matvec || op == Op::Matmul))
             a.tokens = a.w == tied_weight ? tied_bits : 4;
@@ -368,6 +397,8 @@ struct Metal {
             U rows_per_group = op == Op::Matvec && q8_gemv_packed ? 4 * simdgroups : simdgroups;
             encoder->dispatchThreadgroups(MTL::Size((count + rows_per_group - 1) / rows_per_group, 1, 1),
                                           MTL::Size(width * simdgroups, 1, 1));
+        } else if (tiled) {
+            encoder->dispatchThreadgroups(MTL::Size(count / 16, 1, 1), MTL::Size(32, 1, 1));
         } else if (op == Op::Matmul) {
             U token_tile = planar_q8 ? 16 : 8;
             encoder->dispatchThreadgroups(MTL::Size((count + 15) / 16, (a.p + token_tile - 1) / token_tile, 1),

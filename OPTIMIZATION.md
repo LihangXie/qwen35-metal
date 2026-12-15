@@ -6,7 +6,7 @@
 |---|---|---|
 | P0-1 Decode GEMV | 已有原版、向量化和 planar Q8。本增量新增 BF16 多行 SIMD 路径、真实矩阵微基准和命令统计。 | GEMV ≥90 GB/s，Q8 90～105 tok/s，BF16 62～66 tok/s。实测 BF16 36.48、Q8 50.44 tok/s；head 超过 90 GB/s，整体仍低于目标。 |
 | P0-2 INT4 | Group 64 CPU/Metal 路径已接通，主体 Q4，tied head 可选 Q4/Q6/Q8。 | 约 450 MB，155～185 tok/s，固定测试集质量评估，记录相对 BF16 的困惑度差值。 |
-| P0-3 Prefill | 当前有 BF16 GEMM 和块内顺序递推。SIMD 矩阵 GEMM、量化 prefill 和 WY 并行递推待实施。 | 355-token TTFT 180～260 ms，prefill 1400～2000 tok/s，核对 cache 和 GDN 状态。 |
+| P0-3 Prefill | 已实现 Q8 SIMD GEMM、分块因果注意力、前缀快照和按算子计时。355 token 引擎 TTFT 中位数 259.3 ms，1,369 tok/s。GDN 仍为块内顺序递推。[实测](BENCHMARK.md) | 355-token TTFT 180～260 ms，prefill 1400～2000 tok/s，核对 cache 和 GDN 状态。 |
 | P1-1 GDN | 已有无融合原版和并行单步实验。状态布局、环形卷积和融合待实施。 | 用单项 GPU 耗时与端到端加速验收。 |
 | P1-2 融合 | 已有 gate/up/SwiGLU 实验，未观察到明显端到端提升。 | 主要融合组合待实现，dispatch 目标 <110/token。 |
 | P1-3 GPU 采样 | 批量 greedy 已有 GPU argmax 与 token feedback。 | 独立 GPU greedy、Top-K、温度和概率采样待实施。 |

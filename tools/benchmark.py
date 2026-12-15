@@ -49,7 +49,7 @@ def load_requests(dataset, checkpoint, question_ids=IDS):
 def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode,
                 q8_gemv_packed=False, q8_fused_mlp=False, q8_lm_head_split=False, gdn_single=False, q8_fast=False,
                 decode_batch=1, bf16_gemv=False, runtime_stats=False, gpu_top_k=0, seed=0,
-                fuse_decode=False, decode_async=False, flash_decode=False):
+                fuse_decode=False, decode_async=False, flash_decode=False, profile_prefill=False):
     cmd = [str(binary.resolve()), str(model), "--backend", backend, "--benchmark",
            "--prefill-chunk", str(chunk), "--generate", str(OUTPUT_TOKENS), *map(str, ids)]
     if bf16_gemv:
@@ -70,6 +70,8 @@ def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode,
         cmd.append("--gdn-block")
     if gdn_single:
         cmd.append("--gdn-single")
+    if profile_prefill:
+        cmd.append("--profile-prefill")
     if profile_mode:
         cmd += ["--profile-decode", profile_mode]
     if q8_gemv_packed:
@@ -101,6 +103,12 @@ def run_request(binary, model, backend, ids, chunk, block_gdn, profile_mode,
     gaps = [end - begin for begin, end in zip(marks, marks[1:])]
     if marks[0] <= 0 or marks[-1] <= marks[0] or any(gap < 0 or (gap == 0 and decode_batch == 1) for gap in gaps):
         raise ValueError("invalid time measurements")
+    if profile_prefill:
+        line = next((line for line in result.stderr.splitlines() if line.startswith("PREFILL_PROFILE ")), "")
+        profile = json.loads(line.removeprefix("PREFILL_PROFILE "))
+        if profile["steps"] != len(ids):
+            raise ValueError("prefill profile does not match prompt length")
+        values["prefill_profile"] = profile
     if profile_mode:
         profile_line = next((line[8:] for line in result.stderr.splitlines() if line.startswith("PROFILE ")), None)
         if profile_line is None:
@@ -154,8 +162,10 @@ def summarize(rows):
             if per_token["gpu_timed_buffers"] != per_token["command_buffers"]:
                 per_token["gpu_ms"] = None
             result["runtime"][phase] = per_token
-    if "decode_profile" in rows[0]:
-        profiles = [row["decode_profile"] for row in rows]
+    for phase in ("prefill_profile", "decode_profile"):
+        if phase not in rows[0]:
+            continue
+        profiles = [row[phase] for row in rows]
         steps = sum(p["steps"] for p in profiles)
         metrics = {key: sum(p[key] for p in profiles) / steps
                    for key in profiles[0] if key.endswith("_ms")}
@@ -165,10 +175,10 @@ def summarize(rows):
                 total = ops.setdefault(name, dict(calls=0, ms_per_token=0))
                 total["calls"] += stat["calls"]
                 total["ms_per_token"] += stat["ms"] / steps
-        result["decode_profile"] = dict(timing=profiles[0]["timing"], mode=profiles[0]["mode"],
-                                        steps=steps, ms_per_token=metrics, ops=ops)
+        result[phase] = dict(timing=profiles[0]["timing"], mode=profiles[0]["mode"],
+                             steps=steps, ms_per_token=metrics, ops=ops)
         if "sampled_passes" in profiles[0]:
-            result["decode_profile"]["sampled_passes_per_token"] = (
+            result[phase]["sampled_passes_per_token"] = (
                 sum(p["sampled_passes"] for p in profiles) / steps
             )
     return result
@@ -183,6 +193,7 @@ def main():
     parser.add_argument("--model", type=Path, action="append", help="repeat for multiple weight files")
     parser.add_argument("--prefill-chunk", type=int, choices=range(1, 33), default=1)
     parser.add_argument("--question-id", type=int, action="append", choices=IDS)
+    parser.add_argument("--profile-prefill", action="store_true")
     parser.add_argument("--profile-decode",
                         choices=("stages", "ops", "budget", "budget-detail", "budget-kernels"))
     parser.add_argument("--repeat", type=int, default=1)
@@ -232,6 +243,8 @@ def main():
         models.insert(0, Path("weights/qwen35-bf16.bin"))
     if args.prefill_chunk > 1 and not args.model:
         parser.error("select BF16, planar Q8 or INT4 weights explicitly with --model for chunked prefill")
+    if args.profile_prefill and args.backend != "metal":
+        parser.error("--profile-prefill requires Metal")
     if args.profile_decode and args.backend == "metal-step":
         parser.error("decode profiling uses cpu or metal")
     if args.profile_decode in ("budget", "budget-detail", "budget-kernels") and (
@@ -249,7 +262,7 @@ def main():
                                   args.gdn_block, args.profile_decode, args.q8_gemv_packed,
                                   args.q8_fused_mlp, args.q8_lm_head_split, args.gdn_single, args.q8_fast,
                                   args.decode_batch, args.bf16_gemv, args.runtime_stats, args.gpu_top_k,
-                                  args.seed, args.fuse_decode, args.decode_async, args.flash_decode)
+                                  args.seed, args.fuse_decode, args.decode_async, args.flash_decode, args.profile_prefill)
                 row.update(question_id=question_id, category=category, trial=trial + 1)
                 rows.append(row)
                 print(f"{model.stem} {len(rows)}/{len(requests) * args.repeat}: "
@@ -261,7 +274,7 @@ def main():
         print(json.dumps(summary, indent=2), flush=True)
     report = dict(dataset="MT-Bench", revision=REVISION, dataset_sha256=DATASET_SHA256,
                   question_ids=question_ids, generated_tokens_per_request=OUTPUT_TOKENS,
-                  profile_decode=args.profile_decode, q8_gemv_packed=args.q8_gemv_packed,
+                  profile_prefill=args.profile_prefill, profile_decode=args.profile_decode, q8_gemv_packed=args.q8_gemv_packed,
                   q8_fused_mlp=args.q8_fused_mlp, q8_lm_head_split=args.q8_lm_head_split,
                   backend=args.backend, prefill_chunk=args.prefill_chunk, gdn_block=args.gdn_block,
                   gdn_single=args.gdn_single, q8_fast=args.q8_fast,

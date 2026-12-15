@@ -14,7 +14,9 @@ Python 的 Transformers 和 NumPy 仅用于离线验证与打包，生产 CLI �
 
 ## Prefill 与 decode
 
-BF16、planar Q8 和 INT4 prefill 可按 1～32 个 token 分块。planar Q8 在 Metal GEMM 内反量化并用 FP32 SIMD-group 矩阵累加，相同 tile 内的 16 个输入 token 共享权重 tile。GDN 的分块递推保持块内因果顺序。短上下文的融合 Attention 可在同一次 dispatch 处理多个 Query token，每个 Query 只看到自己的因果前缀。只需生成时省去中间位置的 LM head，最后一个输入 token 用于生成首个输出。
+BF16、planar Q8 和 INT4 prefill 可按 1～32 个 token 分块。默认 planar Q8 在 Metal GEMM 内反量化，按 FP32 SIMD-group 矩阵累加。完整块用 32×16 输出 tile，2～8 行尾块在组内补零，其他形状保留通用路径。GDN 在块内按因果顺序更新状态。只需生成时省去中间位置的 LM head，最后一个输入 token 用于生成首个输出。
+
+默认服务在完整块和超过 512 的多行尾块上运行分块注意力。每 64 个 KV 位置产生一组局部最大值、指数和与加权 V。对齐时使用 `attention_tile8`，8 个 query 共享一次矩阵分块，按每行的实际位置屏蔽未来 token。非对齐尾块使用按行分派的 `attention_split`。两条路径都用 `attention_merge` 重标定局部 softmax 并应用门控。单头暂存区最多容纳 4,096 组部分结果，长窗口按需拆分 query。精确因果注意力的总计算量仍随输入长度平方增长。
 
 Decode 用单 token GEMV 和递推状态。planar Q8 对大矩阵按形状选择多行 SIMD kernel，小矩阵使用回退。P0-1 新增 `--bf16-gemv`，让对齐的大尺寸 BF16 GEMV 复用四行激活并在 SIMD 内规约。批量 decode 可把多步 greedy 生成编到同一命令缓冲，最后成批返回。
 

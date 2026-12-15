@@ -478,6 +478,82 @@ kernel void matmul_bf16(device float* s [[buffer(0)]], device const uchar* w [[b
     if (row < a.count && token < a.p) s[a.out + token * a.count + row] = sum;
 }
 
+// Each SIMD group dequantizes a 16-channel weight tile once for all
+// queries. Pad only the partial 8-row tail, never read past the chunk.
+template<uint Rows>
+inline void q8_tile(device float* s, device const uchar* w, constant Args& a,
+                    uint group, uint tid, threadgroup float4 (*tile)[8],
+                    threadgroup float* scratch) {
+    uint first = group * 16;
+    device const uint4* weights = reinterpret_cast<device const uint4*>(w + a.w);
+    device const float* scales = reinterpret_cast<device const float*>(w +
+        (a.scale_offset ? a.scale_offset : a.w + a.count * a.n));
+    simdgroup_float8x8 c[Rows / 8][2];
+    #pragma unroll
+    for (uint r = 0; r < Rows / 8; ++r)
+        c[r][0] = c[r][1] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    for (uint base = 0; base < a.n; base += 32) {
+        uint r = tid / 2, col = tid % 2 * 4;
+        uint off = (first + r) * a.n + base;
+        uint4 v = weights[off / 16 + tid % 2];
+        float scale = scales[off / 32];
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j)
+            tile[r][col + j] = float4(as_type<char4>(v[j])) * scale;
+        if (Rows == 8) {
+            #pragma unroll
+            for (uint t = 0; t < 8; ++t)
+                scratch[t * 32 + tid] = t < a.p ? s[a.x + t * a.n + base + tid] : 0.0f;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint k = 0; k < 32; k += 8) {
+            simdgroup_float8x8 y0, y1;
+            simdgroup_load(y0, reinterpret_cast<threadgroup float*>(&tile[0][k / 4]), 32, ulong2(0), true);
+            simdgroup_load(y1, reinterpret_cast<threadgroup float*>(&tile[8][k / 4]), 32, ulong2(0), true);
+            #pragma unroll
+            for (uint r = 0; r < Rows / 8; ++r) {
+                simdgroup_float8x8 x;
+                if (Rows == 8) simdgroup_load(x, scratch + k, 32);
+                else simdgroup_load(x, s + a.x + r * 8 * a.n + base + k, a.n);
+                simdgroup_multiply_accumulate(c[r][0], x, y0, c[r][0]);
+                simdgroup_multiply_accumulate(c[r][1], x, y1, c[r][1]);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma unroll
+    for (uint r = 0; r < Rows / 8; ++r) {
+        if (Rows == 8) {
+            simdgroup_store(c[r][0], scratch, 16);
+            simdgroup_store(c[r][1], scratch + 8, 16);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < a.p * 16; i += 32)
+                s[a.out + (i / 16) * a.count + first + i % 16] = scratch[i];
+            return;
+        }
+        device float* dst = s + a.out + r * 8 * a.count + first;
+        simdgroup_store(c[r][0], dst, a.count);
+        simdgroup_store(c[r][1], dst + 8, a.count);
+    }
+}
+
+kernel void matmul_q8_chunk32(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                              constant Args& a [[buffer(2)]], uint group [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float4 tile[16][8];
+    threadgroup float scratch[1];
+    q8_tile<32>(s, w, a, group, tid, tile, scratch);
+}
+
+kernel void matmul_q8_chunk8(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
+                              constant Args& a [[buffer(2)]], uint group [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float4 tile[16][8];
+    threadgroup float scratch[256];
+    q8_tile<8>(s, w, a, group, tid, tile, scratch);
+}
+
 // A 16-token by 16-channel tile. Four SIMD groups each accumulate an FP32 8x8 subtile.
 kernel void matmul_q8_planar(device float* s [[buffer(0)]], device const uchar* w [[buffer(1)]],
                              constant Args& a [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]],
@@ -651,14 +727,84 @@ kernel void attention_step(device float* s [[buffer(0)]], constant Args& a [[buf
 }
 
 // One group per query head and 64-position KV tile. A record holds max, mass, and the unnormalized output.
+// 8 causal queries x 64 keys. Four SIMD groups share the normalized
+// weights. Only complete 8-row chunks aligned to 8 KV positions enter here.
+kernel void attention_tile8(device float* s [[buffer(0)]], constant Args& a [[buffer(2)]],
+                            uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scores[8][64];
+    uint tile = group % a.aux, head = (group / a.aux) % a.tokens;
+    uint query = group / (a.aux * a.tokens) * 8;
+    uint first = tile * 64, end = a.p - 1 + query + 8;
+    uint row = query * a.tokens + head;
+    uint step = a.tokens * a.aux * (a.n + 2);
+    device float* partial = s + a.out + (row * a.aux + tile) * (a.n + 2);
+    if (first >= end) {
+        for (uint r = 0; r < 8; ++r)
+            for (uint i = tid; i < a.n + 2; i += 128)
+                partial[r * step + i] = i == 0 ? -INFINITY : 0.0f;
+        return;
+    }
+    uint length = min(64u, end - first);
+    uint kv = (head / a.groups) * a.n + first * a.stride;
+    uint pitch = a.tokens * a.n;
+    for (uint col = simd * 8; col < length; col += 32) {
+        simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        for (uint k = 0; k < a.n; k += 8) {
+            simdgroup_float8x8 x, y;
+            simdgroup_load(x, s + a.x + row * a.n + k, pitch);
+            simdgroup_load(y, s + a.y + kv + col * a.stride + k, a.stride, ulong2(0), true);
+            simdgroup_multiply_accumulate(acc, x, y, acc);
+        }
+        simdgroup_store(acc, &scores[0][col], 64);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = simd; r < 8; r += 4) {
+        uint causal = min(64u, end - first - 7 + r);
+        float scale = 1.0f / sqrt(float(a.n));
+        float lo = lane < causal ? scores[r][lane] * scale : -INFINITY;
+        float hi = lane + 32 < causal ? scores[r][lane + 32] * scale : -INFINITY;
+        float maximum = simd_max(max(lo, hi));
+        lo = exp(lo - maximum);
+        hi = exp(hi - maximum);
+        scores[r][lane] = lo;
+        scores[r][lane + 32] = hi;
+        float sum = simd_sum(lo + hi);
+        if (!lane) {
+            partial[r * step] = maximum;
+            partial[r * step + 1] = sum;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint col = simd * 8; col < a.n; col += 32) {
+        simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        for (uint k = 0; k < length; k += 8) {
+            simdgroup_float8x8 x, y;
+            simdgroup_load(x, &scores[0][k], 64);
+            simdgroup_load(y, s + a.scratch0 + kv + k * a.stride + col, a.stride);
+            simdgroup_multiply_accumulate(acc, x, y, acc);
+        }
+        simdgroup_store(acc, partial + 2 + col, step);
+    }
+}
+
 kernel void attention_split(device float* s [[buffer(0)]], constant Args& a [[buffer(2)]],
                             uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
     threadgroup float scores[64], max_parts[4], sum_parts[4];
-    uint head = group / a.aux, first = (group % a.aux) * 64, length = min(64u, a.p - first);
-    uint kv = (head / a.groups) * a.n;
-    device const float* q = s + a.x + head * a.n;
+    // For prefill the outer grid flattens [query, head]. Each query sees
+    // only its own causal prefix, even when a chunk straddles a KV tile.
+    uint row = group / a.aux, first = (group % a.aux) * 64;
+    uint head = a.tokens ? row % a.tokens : row;
+    uint causal = a.p + (a.tokens ? row / a.tokens : 0);
     device float* partial = s + a.out + group * (a.n + 2);
+    if (first >= causal) {
+        for (uint i = tid; i < a.n + 2; i += 128) partial[i] = i == 0 ? -INFINITY : 0.0f;
+        return;
+    }
+    uint length = min(64u, causal - first);
+    uint kv = (head / a.groups) * a.n;
+    device const float* q = s + a.x + row * a.n;
     for (uint pos = simd; pos < length; pos += 4) {
         device const float* key = s + a.y + (first + pos) * a.stride + kv;
         float dot_product = 0.0f;
@@ -724,7 +870,7 @@ kernel void attention_merge(device float* s [[buffer(0)]], constant Args& a [[bu
     if (lane == 0) sum_parts[simd] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     sum = (sum_parts[0] + sum_parts[1]) + (sum_parts[2] + sum_parts[3]);
-    device const float* gate = s + a.y + (2 * head + 1) * a.n;
+    device const float* gate = s + a.y + (a.tokens ? head : 2 * head + 1) * a.n;
     device float* output = s + a.out + head * a.n;
     if (tid < a.n) output[tid] = (low / sum) / (1.0f + exp(-gate[tid]));
     if (tid + 128 < a.n) output[tid + 128] = (high / sum) / (1.0f + exp(-gate[tid + 128]));
