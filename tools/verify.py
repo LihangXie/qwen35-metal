@@ -65,7 +65,8 @@ def reference(checkpoint, packed, prompt, weight_format):
         offset = 96
         weights = model.state_dict()
         with packed.open("rb") as stream, torch.no_grad():
-            joined = stream.read(8) == b"QW35TX02"
+            magic = stream.read(8)
+            joined = magic in (b"QW35TX02", b"QW35TX03")
             for group in packed_layout(config, joined):
                 offset += -offset % 16
                 if weight_format == 2 and len(group[0][1]) == 2:
@@ -108,6 +109,16 @@ def reference(checkpoint, packed, prompt, weight_format):
                     values = (scales[:, None] * quants).reshape(-1)
                     weights[name].view(-1)[start * 32:(start + count) * 32].copy_(torch.from_numpy(values))
                 offset += blocks * 36
+            if magic == b"QW35TX03":
+                # Untie only the reference output projection. The input stays Q8.
+                head = model.get_output_embeddings()
+                head.weight = torch.nn.Parameter(torch.empty_like(head.weight), requires_grad=False)
+                elements = head.weight.numel()
+                offset += -offset % 16
+                for first in range(0, elements // 64, 32768):
+                    count = min(32768, elements // 64 - first)
+                    values = read_group64(stream, offset, elements, first, count, 4)
+                    head.weight.view(-1)[first * 64:(first + count) * 64].copy_(torch.from_numpy(values))
     with torch.inference_mode():
         return model(torch.tensor([prompt]), use_cache=False).logits[0].numpy()
 
@@ -169,6 +180,7 @@ def main():
     precision.add_argument("--q8-planar", action="store_true", help="check planar Q8 only")
     precision.add_argument("--q8-planar-joined", action="store_true", help="check joined planar Q8 projections")
     precision.add_argument("--int4", action="store_true", help="check INT4 model weights")
+    parser.add_argument("--int4-head", action="store_true", help="check joined Q8 with an independent INT4 output")
     parser.add_argument("--head-bits", type=int, choices=(4, 6, 8), default=4)
     precision.add_argument("--both", action="store_true", help="check BF16 and Q8")
     parser.add_argument("--tokens", nargs="+", type=int, default=[15, 21, 34, 9, 15, 8, 55, 89, 21])
@@ -185,6 +197,8 @@ def main():
     parser.add_argument("--decode-async", action="store_true", help="verify asynchronous GPU greedy decode")
     parser.add_argument("--bf16-gemv", action="store_true")
     args = parser.parse_args()
+    if args.int4_head and not args.q8_planar_joined:
+        parser.error("--int4-head requires --q8-planar-joined")
     if args.q8_planar_joined:
         args.q8_planar = True
     if not args.int4 and args.head_bits != 4:
@@ -243,10 +257,10 @@ def main():
         for weight_format in ([0, 1] if args.both else [selected]):
             label = f"INT4-head{args.head_bits}" if args.int4 else ("BF16", "Q8", "Q8-planar")[weight_format]
             if args.q8_planar_joined:
-                label = "Q8-planar-joined"
+                label = "Q8-planar-joined-head4" if args.int4_head else "Q8-planar-joined"
             packed = packed_dir / f"qwen35-{label.lower()}.bin"
             print(f"Checking {label}", flush=True)
-            pack(checkpoint, packed, weight_format, args.q8_planar_joined)
+            pack(checkpoint, packed, weight_format, args.q8_planar_joined, args.int4_head)
             expected = reference(checkpoint, packed, args.tokens, weight_format) if weight_format else original
             if weight_format:
                 delta = np.abs(expected - original)

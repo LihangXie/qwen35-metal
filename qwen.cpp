@@ -89,7 +89,7 @@ struct Layer {
 struct Model {
     Mapping file;
     Config c{};
-    U embedding, norm;
+    U embedding, output_head, norm;
     std::vector<Layer> layers;
     std::vector<std::pair<U, U>> planar_slices;
     bool joined_q8 = false;
@@ -97,9 +97,10 @@ struct Model {
     explicit Model(const char* path) : file(path) {
         if (file.size < 96 || file.size > UINT32_MAX)
             throw std::runtime_error("invalid text weight file size");
-        joined_q8 = std::memcmp(file.data, "QW35TX02", 8) == 0;
+        const bool int4_head = std::memcmp(file.data, "QW35TX03", 8) == 0;
+        joined_q8 = int4_head || std::memcmp(file.data, "QW35TX02", 8) == 0;
         if (!joined_q8 && std::memcmp(file.data, "QW35TX01", 8))
-            throw std::runtime_error("expected a QW35TX01 or QW35TX02 text weight file");
+            throw std::runtime_error("unknown Qwen text weight format");
         std::memcpy(&c, file.data + 8, sizeof(c));
         if (!c.dim || c.dim > 4096 || !c.ff || c.ff > 16384 ||
             !c.layers || c.layers > 32 || !c.heads || c.heads > 32 ||
@@ -166,6 +167,13 @@ struct Model {
             layers.push_back(l);
         }
         norm = tensor(1, c.dim, false, 4);
+        output_head = embedding;
+        if (int4_head) {
+            if (c.dim % 64) throw std::runtime_error("invalid INT4 head width");
+            offset = (offset + 15) & ~size_t(15);
+            output_head = static_cast<U>(offset);
+            offset += size_t(c.vocab) * c.dim / 64 * 36;
+        }
         if (offset != file.size) throw std::runtime_error("unexpected trailing model data");
     }
 
@@ -333,6 +341,8 @@ struct Cpu {
         auto weight = [&](size_t i) {
             if (!model.c.quantized()) return bf16(w, i);
             size_t rows = op == Op::Embed ? a.aux : count;
+            if (a.w == model.output_head && a.w != model.embedding)
+                return group64_weight(w, i, rows * a.n, 4);
             if (model.c.int4())
                 return group64_weight(w, i, rows * a.n, model.c.group64_bits(a.w == model.embedding));
             if (model.c.planar_q8()) {
@@ -789,7 +799,7 @@ struct State {
                 if (b.q8_lm_head_split)
                     b.run(Op::SplitMatvec, {.out=out, .x=norm, .w=model.embedding, .n=c.dim}, c.vocab);
                 else
-                    mv(out, norm, model.embedding, c.vocab, c.dim);
+                    mv(out, norm, model.output_head, c.vocab, c.dim);
             }
         }
     }
@@ -987,7 +997,7 @@ static void benchmark_gemv(const Model& model, const Options& options) {
     const auto& c = model.c;
     U rows, cols, offset;
     if (options.gemv_bench == "head") {
-        rows = c.vocab; cols = c.dim; offset = model.embedding;
+        rows = c.vocab; cols = c.dim; offset = model.output_head;
     } else if (options.gemv_bench == "gate") {
         rows = c.ff; cols = c.dim; offset = model.layers.front().gate;
     } else if (options.gemv_bench == "down") {
@@ -1013,7 +1023,8 @@ static void benchmark_gemv(const Model& model, const Options& options) {
     if (stats.gpu_timed_buffers != stats.command_buffers || stats.gpu_ms <= 0)
         throw std::runtime_error("GEMV benchmark requires valid Metal GPU timestamps");
     uint64_t elements = uint64_t(rows) * cols;
-    uint64_t bytes = c.matrix_bytes(elements, options.gemv_bench == "head");
+    uint64_t bytes = options.gemv_bench == "head" && model.output_head != model.embedding
+        ? elements / 64 * 36 : c.matrix_bytes(elements, options.gemv_bench == "head");
     double ms = stats.gpu_ms / options.gemv_repeat;
     double checksum = 0;
     for (U i = 0; i < rows; ++i) checksum += backend.data()[cols + i];

@@ -25,6 +25,8 @@ struct Metal {
     bool bf16_gemv;
     bool int4;
     U tied_weight, tied_bits;
+    U output_head;
+    NS::SharedPtr<MTL::ComputePipelineState> int4_head_pipe;
     RuntimeStats* stats = nullptr;
     Clock::time_point encoding_start{};
     DecodeProfile* profile = nullptr;
@@ -45,7 +47,8 @@ struct Metal {
           device(NS::TransferPtr(MTL::CreateSystemDefaultDevice())), step(step),
           q8_gemv_packed(q8_gemv_packed), q8_fused_mlp(q8_fused_mlp), q8_lm_head_split(q8_lm_head_split),
           q8_fast(q8_fast), fuse_decode(fuse_decode), planar_q8(model.c.planar_q8()), bf16_gemv(bf16_gemv), int4(model.c.int4()),
-          tied_weight(model.embedding), tied_bits(int4 ? model.c.group64_bits(true) : 0) {
+          tied_weight(model.embedding), tied_bits(int4 ? model.c.group64_bits(true) : 0),
+          output_head(model.output_head) {
         if (!device) throw std::runtime_error("no Metal device available in this process");
         if (!device->hasUnifiedMemory())
             throw std::runtime_error("Metal with unified memory is required");
@@ -68,6 +71,14 @@ struct Metal {
         NS::Error* error = nullptr;
         auto library = NS::TransferPtr(device->newLibrary(string(metal_source), options.get(), &error));
         if (!library) fail("Metal shader compilation failed", error);
+        if (output_head != tied_weight) {
+            auto function = NS::TransferPtr(library->newFunction(string("matvec_group64")));
+            if (!function) throw std::runtime_error("missing INT4 output shader");
+            int4_head_pipe = NS::TransferPtr(device->newComputePipelineState(function.get(), &error));
+            if (!int4_head_pipe) fail("INT4 output pipeline", error);
+            if (int4_head_pipe->threadExecutionWidth() != 32 || int4_head_pipe->maxTotalThreadsPerThreadgroup() < 64)
+                throw std::runtime_error("INT4 output requires two 32-lane SIMD groups");
+        }
         const char* names[] = {
             int4 ? "embed_group64" : planar_q8 ? "embed_q8_planar" : model.c.quantized() ? "embed_q8" : "embed_bf16",
             int4 ? "matvec_group64" : planar_q8 ? "matvec_q8_planar" : q8_gemv_packed ? "matvec_q8_packed"
@@ -316,7 +327,10 @@ struct Metal {
 
     void run(Op op, Args a, U count, bool finish_group = true) {
         // Small gate projections use the original geometry rather than a cross-group reduction.
-        if (op == Op::Matvec) {
+        bool int4_head = op == Op::Matvec && int4_head_pipe && a.w == output_head;
+        if (int4_head) {
+            a.tokens = 4;
+        } else if (op == Op::Matvec) {
             if (bf16_gemv && a.n % 128 == 0 && count >= 128) op = Op::Bf16SimdMatvec;
             else if (planar_q8 && a.n % 256 == 0 && count >= 128) op = Op::PlanarSimdMatvec;
             else if (q8_fast && !planar_q8 && count >= 128) op = Op::SplitMatvec;
@@ -331,7 +345,7 @@ struct Metal {
                 open_encoder(pass, kernels ? op : Op::Count);
             }
         }
-        auto* pipeline = pipes[size_t(op)].get();
+        auto* pipeline = int4_head ? int4_head_pipe.get() : pipes[size_t(op)].get();
         a.count = count;
         if (int4 && (op == Op::Embed || op == Op::Matvec || op == Op::Matmul))
             a.tokens = a.w == tied_weight ? tied_bits : 4;
@@ -345,7 +359,7 @@ struct Metal {
                    op == Op::TopKTiles || op == Op::TopKFinish || op == Op::AttentionStep ||
                    op == Op::AttentionSplit || op == Op::AttentionMerge) {
             encoder->dispatchThreadgroups(MTL::Size(count, 1, 1), MTL::Size(128, 1, 1));
-        } else if (op == Op::PlanarSimdMatvec || op == Op::Bf16SimdMatvec || (op == Op::Matvec && int4)) {
+        } else if (op == Op::PlanarSimdMatvec || op == Op::Bf16SimdMatvec || (op == Op::Matvec && (int4 || int4_head))) {
             encoder->dispatchThreadgroups(MTL::Size((count + 7) / 8, 1, 1), MTL::Size(64, 1, 1));
         } else if (op == Op::SplitMatvec || (op == Op::Matvec && planar_q8)) {
             encoder->dispatchThreadgroups(MTL::Size((count + 1) / 2, 1, 1), MTL::Size(128, 1, 1));

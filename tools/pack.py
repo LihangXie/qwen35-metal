@@ -130,7 +130,9 @@ def quantize_group64(out, raw, start, length, bits):
         out.write(scale.astype("<f4", copy=False).tobytes())
 
 
-def pack(directory, output, weight_format, joined=False):
+def pack(directory, output, weight_format, joined=False, int4_head=False):
+    if int4_head and not joined:
+        raise ValueError("INT4 output head requires joined planar Q8")
     if joined and weight_format != 2:
         raise ValueError("joined weights require planar Q8")
     config = json.loads((directory / "config.json").read_text())
@@ -152,7 +154,7 @@ def pack(directory, output, weight_format, joined=False):
         "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim",
         "linear_value_head_dim", "linear_conv_kernel_dim")]
     full_mask = sum(1 << i for i, kind in enumerate(layers) if kind == "full_attention")
-    magic = b"QW35TX02" if joined else b"QW35TX01"
+    magic = b"QW35TX03" if int4_head else b"QW35TX02" if joined else b"QW35TX01"
     header = struct.pack("<8s16I2f16x", magic, *dims, weight_format, rotary, *linear, full_mask,
                          c["rms_norm_eps"], rope["rope_theta"])
     index = directory / "model.safetensors.index.json"
@@ -243,6 +245,14 @@ def pack(directory, output, weight_format, joined=False):
                     else:
                         with memoryview(raw)[base + start:base + end] as view:
                             out.write(view)
+                if int4_head:
+                    # Keep the Q8 input embedding. Quantize the output directly from BF16.
+                    name, shape = next(iter(tensor_layout(config)))
+                    if shape[1] % 64:
+                        raise ValueError("INT4 head requires columns divisible by 64")
+                    start, end, _, _ = span(name, shape)
+                    out.write(bytes(-out.tell() % 16))
+                    quantize_group64(out, raw, base + start, end - start, 4)
             os.replace(temporary, output)
         finally:
             if temporary is not None:
@@ -259,8 +269,11 @@ if __name__ == "__main__":
     precision.add_argument("--q8-planar-joined", action="store_true")
     precision.add_argument("--int4", action="store_true")
     parser.add_argument("--head-bits", type=int, choices=(4, 6, 8), default=4)
+    parser.add_argument("--int4-head", action="store_true", help="append an independent Group64 INT4 output to joined Q8")
     args = parser.parse_args()
+    if args.int4_head and not args.q8_planar_joined:
+        parser.error("--int4-head requires --q8-planar-joined")
     if not args.int4 and args.head_bits != 4:
         parser.error("--head-bits requires --int4")
     weight_format = int4_weight_format(args.head_bits) if args.int4 else 2 if args.q8_planar or args.q8_planar_joined else int(args.q8)
-    pack(args.checkpoint, args.output, weight_format, args.q8_planar_joined)
+    pack(args.checkpoint, args.output, weight_format, args.q8_planar_joined, args.int4_head)
