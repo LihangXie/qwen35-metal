@@ -82,6 +82,7 @@ def main():
     parser.add_argument("--lengths", nargs="+", type=int, default=[128, 1024, 2048, 3840])
     parser.add_argument("--tokens", type=int, default=256)
     parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--require-cold", action="store_true", help="Fail on prefix cache hits")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or args.repeat < 1 or not 2 <= args.tokens <= 1024:
@@ -96,10 +97,13 @@ def main():
     for trial in range(args.repeat):
         for n in args.lengths if trial % 2 == 0 else reversed(args.lengths):
             r = measure(args, prompts[n], n, args.tokens)
+            cached = r.get("prompt_tokens_details", {}).get("cached_tokens")
+            if args.require_cold and cached != 0:
+                raise RuntimeError("Cold run requires reported cached_tokens=0. Start with --prefix-cache-slots 0.")
             rows.append(dict(trial=trial, **r))
             args.output.write_text(json.dumps(rows, indent=2))
             print(trial, n, r["completion_tokens"], r["chunks"], r["finish"],
-                  round(r["ttft_ms"], 1), round(r["decode_tps"], 2), flush=True)
+                  round(r["ttft_ms"], 1), round(r["decode_tps"], 2), "cached", cached, flush=True)
     for n in prompts:
         group = [r for r in rows if r["prompt_tokens"] == n]
         rates = [r["decode_tps"] for r in group]

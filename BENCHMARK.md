@@ -1,6 +1,57 @@
 # 性能基线与测量
 
-## M4 默认 HTTP 服务实测（2026-12-15）
+## M4 分块 prefill 与前缀缓存（2026-12-15）
+
+[性能表](README.md#m4-性能实测) · [测试记录](benchmarks/results/prefill-m4.json)。新旧服务均用相同的果园建议任务，计时从发送 HTTP 请求到首个非空 SSE 文本片段。新版本冷请求统一使用 8,192 窗口，预热一次，显式要求所有测量行的缓存命中为零。旧版前四档的服务窗口为 4,096。不同批次会受 GPU 负载影响。
+
+服务端执行 `make serve SERVE_ARGS="--context 8192 --prefix-cache-slots 0"`，在另一终端运行以下命令。
+
+```sh
+python3 tools/benchmark_api.py --require-cold --lengths 128 355 1024 2048 3840 \
+  --repeat 3 --tokens 256 --output build/api-cold.json
+python3 tools/benchmark_api.py --require-cold --lengths 7168 --repeat 1 --tokens 1024 \
+  --output build/api-full.json
+```
+
+### 命中与并发
+
+另用 `make serve SERVE_ARGS="--workers 2"`，上下文 4,096，每档连续发两个相同请求，输出 32 token。切换长度前插入一条无关的短输入清空可复用前缀。每组仅测一对，表内各对的输出 SHA-256 一致。单独复测某档可用 `python3 tools/benchmark_api.py --lengths 3840 --tokens 32 --repeat 2 --output build/repeat.json`。脚本会先发送 128 token 预热请求，查看每行的 cached 值判断实际命中。
+
+| 输入 | 第一次首段（ms） | 第二次首段（ms） | 复用 token |
+|---:|---:|---:|---:|
+| 355 | 275.6 | 21.6 | 352 |
+| 1024 | 870.7 | 32.4 | 992 |
+| 2048 | 2154.8 | 38.9 | 2016 |
+| 3840 | 4035.3 | 47.8 | 3808 |
+
+固定 system 和 read 工具定义，改变用户问题，第二条输入命中 704/728 token。另一次并发测试先提交 3,840 token 的请求，约 200 ms 后提交 16 token 的请求，均输出 12 token。短请求全程 350 ms，长请求 4.58 s。双进程允许短请求先完成，也会竞争 GPU 资源。
+
+### 355 token 的算子计时
+
+MT-Bench 140，常驻权重预热后的引擎时间，不含分词和 HTTP。安装测试依赖并构建后运行以下命令。
+
+```sh
+python3 tools/benchmark.py --model weights/qwen35-q8-planar-joined-head4.bin \
+  --question-id 140 --prefill-chunk 32 --gdn-block --q8-fast --gpu-top-k 1 \
+  --fuse-decode --flash-decode --decode-async --runtime-stats \
+  --repeat 3 --output build/short.json
+```
+
+无算子采样的三次 TTFT 分别为 259.3、258.0、309.0 ms，prefill 中位数 1,369 tok/s。每次 prefill 共 12 个 command buffer、5,825 次 dispatch。把最后一行改为 `--profile-prefill --output build/profile.json` 即可采样。二进制需要 `--backend metal --benchmark`，在 stderr 输出 `PREFILL_PROFILE`。报告的 `requests[].prefill_profile.ops` 按算子提供调用数和总毫秒数，`summary.prefill_profile` 按输入 token 汇总。
+
+一次采样记录到 GPU 区间 364.93 ms，其中 Q8 GEMM 247.44 ms、GDN 组 23.72 ms（含 delta_block 15.72 ms）、全注意力组 9.84 ms、输出头 2.05 ms。投影统一归入 GEMM。采样把算子拆成独立 compute pass，增加了编码和同步开销，62.62 ms 的 pass 间隙不能直接当作正常运行的调度成本。
+
+### 数值与服务回归
+
+对照旧版引擎和相同的 Q8 + INT4 Head 权重，NumPy `default_rng(33)` 为每组生成 [0, 60000) 随机 ID。32 行块测 355、513、584 个位置，31 行块测 561 个位置。逐位置比较全词表 logits，2,013 个位置贪心选择一致，最大绝对误差 3.41e-5。这项检查只比较本次内核改动，不衡量量化对任务质量的影响。
+
+```sh
+QWEN_TEST_METAL=1 python3 -m unittest tools.test_worker tools.test_tool_calls
+```
+
+集成测试使用独立子进程，检查前缀分叉、输出长度变化、取消和恢复、排队超时、进程崩溃自动重启。需要本机 Metal 和默认权重。
+
+## 旧版 M4 HTTP 服务基线（2026-12-15）
 
 Qwen3.5-0.8B，Q8 joined 主体与输入嵌入，独立 Group64 INT4 输出，单线程 DeltaGates 局部状态列，异步逐 token 解码。通过本机 HTTP SSE 发请求，测量到第一个非空文本片段的延迟。Decode 速度用输出 token 数减一除以首尾非空文本片段之间的时间。每个长度三次，每次 256 个输出 token，预热一次，正序、逆序、正序交替。所有输出均达到长度上限，每个输出 token 对应一个非空片段，同一输入的输出哈希一致。
 

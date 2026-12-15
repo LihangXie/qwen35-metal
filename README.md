@@ -13,7 +13,7 @@
 <details>
 <summary>首次安装与旧版升级</summary>
 
-需要 macOS、Apple Silicon、支持 C++20 的 Xcode 命令行工具和 Python。将 Apple [metal-cpp](https://developer.apple.com/metal/cpp/) 头文件放到 `vendor/metal-cpp`，或用 `METAL_CPP` 指向包含 `Foundation/` 和 `Metal/` 的目录。Make 也能使用 `QWEN_PYTHON` 环境中 MLX 自带的头文件。
+需要 macOS、Apple Silicon、支持 C++20 的 Xcode 命令行工具和 Python 3.11+。将 Apple [metal-cpp](https://developer.apple.com/metal/cpp/) 头文件放到 `vendor/metal-cpp`，或用 `METAL_CPP` 指向包含 `Foundation/` 和 `Metal/` 的目录。Make 也能使用 `QWEN_PYTHON` 环境中 MLX 自带的头文件。
 
 在虚拟环境中执行以下命令。已有 `weights/hf35` 官方 checkpoint 时可跳过下载。
 
@@ -94,7 +94,14 @@ for chunk in reply:
         print(chunk.choices[0].delta.content or "", end="", flush=True)
 ```
 
-默认上下文为 4,096 token，包含聊天模板、全部历史和预留输出。超出时会返回 `context_length_exceeded`，可缩短历史或减小 `max_tokens`。服务串行推理，默认允许四个请求等待。队列满时返回 HTTP 429，客户端可退避重试。用 `--queue-size` 调整等待数量。
+默认上下文为 4,096 token，包含聊天模板、全部历史和预留输出。超出时会返回 `context_length_exceeded`。可缩短历史或减小 `max_tokens`。
+
+### 多轮对话与服务诊断
+
+- 默认启用前缀复用。保持 system、工具定义及历史消息的顺序和内容稳定。普通响应或开启 `stream_options.include_usage` 的流式响应可查看 `usage.prompt_tokens_details.cached_tokens`。每个 worker 默认保留四份快照，只跟踪最近一条输入。需要隔离本机客户端或测冷请求时设置 `--prefix-cache-slots 0`。
+- 默认单 worker，最多四个等待请求。队列满或等待超过 30 秒返回 HTTP 429。可用 `--queue-size` 和 `--queue-timeout` 调整。长短请求并发时可用 `make serve SERVE_ARGS="--workers 2"`，会额外占用内存并共享 GPU 带宽。
+- 子进程退出或连续 120 秒没有 worker 响应时自动重启，可用 `--worker-timeout` 调整秒数。检查 `/health` 的 `workers_ready`。全部不可用时返回 HTTP 503。已启动的 SSE 会发送错误事件，服务不会重放请求。
+- 请求日志包含 `input_tokens`、`cached_tokens`、`output_tokens`、`queue_ms`、`ttft_ms`、`prefill_ms`、`prefill_tok_s`、`decode_tok_s`、`finish_reason`。TTFT 从请求到达算到服务收到首个生成 token，含排队。prefill 速度仅计未缓存输入，时间含状态恢复和首 token 采样。decode 按首尾 token 间隔计算，包含传输背压。首段可见文本可能更晚，尤其是工具调用。
 
 ## M4 性能实测
 
@@ -109,9 +116,9 @@ for chunk in reply:
 | 3,840 | 256 | 28.488 s | 3.420 s | 79.94 tok/s | 6.57 s |
 | 7,168 | 1,024 | 97.17 s | 8.640 s | 55.65 tok/s | 27.03 s |
 
-生成速度按首尾非空文本片段之间的时间计算，未达到持续 100 tok/s。
+生成速度按首尾非空文本片段之间的时间计算，未达到持续 100 tok/s。另开默认缓存、4,096 窗口和双 worker，串行重复同一个 3,840 token 请求，第二次命中 3,808 token，首段 **47.8 ms**。这是单次重复输入结果，修改历史或工具定义会改变命中长度。
 
-[分块优化记录](docs/optimization-log/018-metal-prefill.md) · [新版本实测数据](benchmarks/results/prefill-m4.json) · [旧版数据](benchmarks/results/api-q8-head4-m4.json)
+[复现命令和算子分析](BENCHMARK.md) · [新版本实测数据](benchmarks/results/prefill-m4.json) · [旧版数据](benchmarks/results/api-q8-head4-m4.json)
 
 <details>
 <summary>命令行、验收与引擎实现</summary>

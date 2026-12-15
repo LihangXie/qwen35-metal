@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Serve one resident Qwen Metal engine over a local OpenAI-compatible API."""
+"""Serve Qwen Metal workers over a local OpenAI-compatible API."""
 
 import argparse
 import asyncio
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 import json
 import logging
 from pathlib import Path
@@ -38,43 +38,134 @@ class APIError(ValueError):
 
 
 class Engine:
-    def __init__(self, process):
-        self.process = process
+    def __init__(self, args):
+        self.args = args
+        self.process = None
+        self.online = False
+        self.busy = False
 
     @property
     def ready(self):
-        return self.process.returncode is None
+        return self.online and self.process.returncode is None
+
+    async def start(self):
+        args = self.args
+        self.process = await asyncio.create_subprocess_exec(
+            str(args.binary.resolve()), str(args.weights.resolve()), "--worker-context", str(args.context),
+            "--prefix-cache-slots", str(args.prefix_cache_slots),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, start_new_session=True,
+        )
+        if await asyncio.wait_for(self.process.stdout.readline(), 60) != b"ready\n":
+            raise RuntimeError("Unexpected Metal worker startup response")
+        self.online = True
+        LOG.info("worker_ready pid=%d", self.process.pid)
+
+    def abort(self):
+        self.online = False
+        with suppress(ProcessLookupError):
+            self.process.kill()
 
     async def command(self, data):
         try:
             self.process.stdin.write(data)
-            await self.process.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError) as exc:
+            async with asyncio.timeout(self.args.worker_timeout):
+                await self.process.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, asyncio.TimeoutError) as exc:
+            self.abort()
             raise APIError("Metal worker is unavailable", 503) from exc
 
     async def read(self):
-        line = await self.process.stdout.readline()
+        try:
+            async with asyncio.timeout(self.args.worker_timeout):
+                line = await self.process.stdout.readline()
+        except asyncio.TimeoutError as exc:
+            self.abort()
+            raise APIError("Metal worker stalled", 503, "worker_timeout") from exc
         if not line:
+            self.abort()
             raise APIError("Metal worker is unavailable", 503)
         return line
 
     async def cancel(self):
-        """Drain the cancelled request before allowing another request onto the pipe."""
+        """Drain the current response before reusing its pipe."""
+        if not self.ready:
+            return
         try:
-            await self.command(b"cancel\n")
-            while await self.read() not in TERMINAL:
-                pass
-        except APIError:
-            LOG.warning("Metal worker exited during cancellation")
+            async with asyncio.timeout(3):
+                await self.command(b"cancel\n")
+                while await self.read() not in TERMINAL:
+                    pass
+        except (APIError, asyncio.TimeoutError):
+            self.abort()
+        except asyncio.CancelledError:
+            self.abort()
+            raise
 
     async def close(self):
+        self.online = False
+        if self.process is None:
+            return
         self.process.stdin.close()
         try:
-            await asyncio.wait_for(self.process.wait(), timeout=3)
+            await asyncio.wait_for(self.process.wait(), 3)
         except asyncio.TimeoutError:
-            with suppress(ProcessLookupError):
-                self.process.kill()
+            self.abort()
             await self.process.wait()
+
+
+class Pool:
+    def __init__(self, args):
+        self.workers = [Engine(args) for _ in range(args.workers)]
+        self.changed = asyncio.Event()
+        self.timeout = args.queue_timeout
+
+    @property
+    def ready(self):
+        return sum(worker.ready for worker in self.workers)
+
+    async def supervise(self, worker):
+        while True:
+            code = await worker.process.wait()
+            LOG.warning("worker_exit pid=%d code=%s", worker.process.pid, code)
+            self.changed.set()
+            # Never let an old request drain or cancel a replacement process.
+            while worker.busy:
+                self.changed.clear()
+                await self.changed.wait()
+            await worker.close()
+            delay = 0.25
+            while True:
+                await asyncio.sleep(delay)
+                try:
+                    await worker.start()
+                    self.changed.set()
+                    break
+                except (OSError, RuntimeError, asyncio.TimeoutError):
+                    LOG.exception("worker restart failed")
+                    await worker.close()
+                    delay = min(10, delay * 2)
+
+    @asynccontextmanager
+    async def lease(self):
+        try:
+            async with asyncio.timeout(self.timeout):
+                while True:
+                    if not self.ready:
+                        raise APIError("Metal workers are restarting", 503)
+                    # Prefer the primary worker to retain locality for serial chats.
+                    worker = next((w for w in self.workers if w.ready and not w.busy), None)
+                    if worker:
+                        break
+                    self.changed.clear()
+                    await self.changed.wait()
+        except asyncio.TimeoutError as exc:
+            raise APIError("Inference queue timed out", 429, "queue_timeout") from exc
+        worker.busy = True
+        try:
+            yield worker
+        finally:
+            worker.busy = False
+            self.changed.set()
 
 
 async def read_json(request):
@@ -153,12 +244,27 @@ class Completion:
         self.output = []
         self.started = False
         self.status = "disconnected"
+        self.cached = 0
+        self.queue_ms = self.prefill_ms = 0
+        self.first = self.last = None
+        self.finish = "disconnected"
+
+    def log(self, status, start):
+        ttft = (self.first - start) * 1000 if self.first else None
+        rate = (len(self.prompt) - self.cached) * 1000 / self.prefill_ms if self.prefill_ms else None
+        decode = (len(self.output) - 1) / (self.last - self.first) if self.first and self.last > self.first else None
+        LOG.info("status=%s duration_ms=%.1f input_tokens=%d cached_tokens=%d output_tokens=%d "
+                 "queue_ms=%.1f ttft_ms=%s prefill_ms=%.1f prefill_tok_s=%s decode_tok_s=%s finish_reason=%s",
+                 status, (time.monotonic() - start) * 1000, len(self.prompt), self.cached, len(self.output),
+                 self.queue_ms, round(ttft, 2) if ttft is not None else "-", self.prefill_ms,
+                 round(rate, 2) if rate else "-", round(decode, 2) if decode else "-", self.finish)
 
     def envelope(self, object_type, **fields):
         return dict(id=self.id, object=object_type, created=self.created, model=self.model, **fields)
 
     def usage(self):
         return dict(prompt_tokens=len(self.prompt), completion_tokens=len(self.output),
+                    prompt_tokens_details={"cached_tokens": self.cached},
                     total_tokens=len(self.prompt) + len(self.output))
 
     def chunk(self, delta, finish=None, *, usage=False):
@@ -192,9 +298,8 @@ class Service:
         self.model = args.model_id
         self.context = args.context
         self.port = args.port
-        self.slots = 1 + args.queue_size
+        self.slots = args.workers + args.queue_size
         self.admitted = 0
-        self.inference = asyncio.Lock()
 
     async def __call__(self, scope, receive, send):
         request = Request(scope, receive)
@@ -210,7 +315,7 @@ class Service:
                 if not self.engine.ready:
                     raise APIError("Metal worker is unavailable", 503)
                 status = 200
-                await JSONResponse({"status": "ready", "model": self.model})(scope, receive, send)
+                await JSONResponse({"status": "ready", "model": self.model, "workers_ready": self.engine.ready})(scope, receive, send)
             elif path == "/v1/models" and method == "GET":
                 status = 200
                 data = [{"id": self.model, "object": "model", "created": 0, "owned_by": "local"}]
@@ -232,14 +337,19 @@ class Service:
             status = "disconnected"
         except APIError as exc:
             status = exc.status
+            if completion:
+                completion.finish = exc.code or "error"
             if completion and completion.started:
                 await event(send, error_body(exc), more=False)
             else:
                 await JSONResponse(error_body(exc), status_code=status)(scope, receive, send)
         finally:
             if scope["path"] == "/v1/chat/completions":
-                LOG.info("status=%s duration_ms=%.1f output_tokens=%d", status,
-                         (time.monotonic() - start) * 1000, len(completion.output) if completion else 0)
+                if completion:
+                    completion.log(status, start)
+                else:
+                    LOG.info("status=%s duration_ms=%.1f finish_reason=rejected", status,
+                             (time.monotonic() - start) * 1000)
 
     async def run(self, completion, scope, receive, send):
         self.admitted += 1
@@ -256,54 +366,27 @@ class Service:
             self.admitted -= 1
 
     async def generate(self, reply, scope, receive, send):
-        async with self.inference:
-            if not self.engine.ready:
-                raise APIError("Metal worker is unavailable", 503)
-            command = " ".join(map(str, [reply.limit, self.tokenizer.eos_token_id, *reply.prompt])) + "\n"
-            running = True
-            try:
-                await self.engine.command(command.encode("ascii"))
-                if reply.stream:
-                    decoder = DecodeStream(skip_special_tokens=True)
-                    emitted = 0
-                    pending = ""
-                    await send({"type": "http.response.start", "status": 200, "headers": [
-                        (b"content-type", b"text/event-stream; charset=utf-8"),
-                        (b"cache-control", b"no-cache"),
-                    ]})
-                    reply.started = True
-                    await event(send, reply.chunk({"role": "assistant", "content": ""}))
-                while True:
-                    line = await self.engine.read()
-                    if line in TERMINAL:
-                        running = False
-                        finish = line.decode("ascii").strip()
-                        break
-                    token = int(line)
-                    reply.output.append(token)
-                    if reply.stream:
-                        piece = decoder.step(self.tokenizer.backend_tokenizer, token)
-                        if reply.validators:
-                            piece, pending = split_stream(pending + (piece or ""))
-                        if piece:
-                            await event(send, reply.chunk({"content": piece}))
-                            emitted += len(piece)
-            finally:
-                if running:
-                    await self.engine.cancel()
+        queued = time.monotonic()
+        try:
+            async with self.engine.lease() as worker:
+                reply.queue_ms = (time.monotonic() - queued) * 1000
+                await self.infer(worker, reply, send)
+        finally:
+            if not reply.queue_ms:
+                reply.queue_ms = (time.monotonic() - queued) * 1000
 
         text = self.tokenizer.decode(reply.output, skip_special_tokens=True, clean_up_tokenization_spaces=False)
         calls = []
-        if reply.validators and finish == "stop":
+        if reply.validators and reply.finish == "stop":
             text, calls = parse_calls(text, reply.validators)
             if calls:
-                finish = "tool_calls"
+                reply.finish = "tool_calls"
         if reply.stream:
-            if emitted < len(text):
-                await event(send, reply.chunk({"content": text[emitted:]}))
+            if reply.emitted < len(text):
+                await event(send, reply.chunk({"content": text[reply.emitted:]}))
             if calls:
                 await event(send, reply.chunk({"tool_calls": [dict(index=i, **c) for i, c in enumerate(calls)]}))
-            await event(send, reply.chunk({}, finish))
+            await event(send, reply.chunk({}, reply.finish))
             if reply.include_usage:
                 await event(send, reply.chunk({}, usage=True))
             await event(send, "[DONE]", more=False)
@@ -311,32 +394,74 @@ class Service:
             message = dict(role="assistant", content=text)
             if calls:
                 message.update(content=text or None, tool_calls=calls)
-            choice = dict(index=0, message=message, finish_reason=finish)
+            choice = dict(index=0, message=message, finish_reason=reply.finish)
             result = reply.envelope("chat.completion", choices=[choice], usage=reply.usage())
             await JSONResponse(result)(scope, receive, send)
         reply.status = 200
+
+    async def infer(self, worker, reply, send):
+        command = " ".join(map(str, [reply.limit, self.tokenizer.eos_token_id, *reply.prompt])) + "\n"
+        running = True
+        try:
+            await worker.command(command.encode("ascii"))
+            if reply.stream:
+                decoder = DecodeStream(skip_special_tokens=True)
+                reply.emitted = 0
+                pending = ""
+                await send({"type": "http.response.start", "status": 200, "headers": [
+                    (b"content-type", b"text/event-stream; charset=utf-8"),
+                    (b"cache-control", b"no-cache"),
+                ]})
+                reply.started = True
+                await event(send, reply.chunk({"role": "assistant", "content": ""}))
+            while True:
+                line = await worker.read()
+                if line in TERMINAL:
+                    running = False
+                    reply.finish = line.decode("ascii").strip()
+                    break
+                if line.startswith(b"prefill "):
+                    _, cached, ms = line.split()
+                    reply.cached, reply.prefill_ms = int(cached), float(ms)
+                    continue
+                reply.last = time.monotonic()
+                if reply.first is None:
+                    reply.first = reply.last
+                token = int(line)
+                reply.output.append(token)
+                if reply.stream:
+                    piece = decoder.step(self.tokenizer.backend_tokenizer, token)
+                    if reply.validators:
+                        piece, pending = split_stream(pending + (piece or ""))
+                    if piece:
+                        await event(send, reply.chunk({"content": piece}))
+                        reply.emitted += len(piece)
+        finally:
+            if running:
+                await worker.cancel()
+
 
 
 async def serve(args):
     tokenizer = AutoTokenizer.from_pretrained(args.checkpoint, local_files_only=True)
     if not tokenizer.is_fast or tokenizer.eos_token_id is None:
         raise RuntimeError("The checkpoint must provide a fast Qwen tokenizer and EOS token")
-    process = await asyncio.create_subprocess_exec(
-        str(args.binary.resolve()), str(args.weights.resolve()), "--worker-context", str(args.context),
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        start_new_session=True,
-    )
-    engine = Engine(process)
+    engine = Pool(args)
+    supervisors = []
     try:
-        if await asyncio.wait_for(engine.read(), timeout=60) != b"ready\n":
-            raise RuntimeError("Unexpected Metal worker startup response")
+        for worker in engine.workers:
+            await worker.start()
+            supervisors.append(asyncio.create_task(engine.supervise(worker)))
         server = uvicorn.Server(uvicorn.Config(
             Service(engine, tokenizer, args), host="127.0.0.1", port=args.port,
             lifespan="off", ws="none", access_log=False, timeout_graceful_shutdown=1,
         ))
         await server.serve()
     finally:
-        await engine.close()
+        for task in supervisors:
+            task.cancel()
+        await asyncio.gather(*supervisors, return_exceptions=True)
+        await asyncio.gather(*(worker.close() for worker in engine.workers))
 
 
 def main():
@@ -348,7 +473,13 @@ def main():
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--context", type=int, default=4096)
     parser.add_argument("--queue-size", type=int, default=4, help="Maximum waiting requests")
+    parser.add_argument("--workers", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--prefix-cache-slots", type=int, choices=range(9), default=4)
+    parser.add_argument("--queue-timeout", type=float, default=30)
+    parser.add_argument("--worker-timeout", type=float, default=120)
     args = parser.parse_args()
+    if not (0 < args.queue_timeout < float("inf") and 0 < args.worker_timeout < float("inf")):
+        parser.error("Timeouts must be positive finite seconds")
     if not (1 <= args.port <= 65535 and args.context >= 2 and args.queue_size >= 0 and args.model_id):
         parser.error("Expected a valid port, context >= 2, nonnegative queue size and a model ID")
     if args.weights == DEFAULT_WEIGHTS and not args.weights.is_file():

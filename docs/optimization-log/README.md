@@ -24,3 +24,4 @@
 | [017](017-metal-int4-group64.md) | INT4 Group 64 CPU、GEMV 和 tiled GEMM |
 | [018](018-metal-prefill.md) | Metal 分块注意力、Q8 GEMM 与 prefill 算子计时 |
 | [019](019-worker-prefix-cache.md) | 固定 KV 层间距与 GDN、卷积状态快照 |
+| [020](020-api-worker-recovery.md) | API 请求指标、可选双 worker 与故障恢复 |
