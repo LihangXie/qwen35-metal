@@ -1,4 +1,4 @@
-"""Run from the project root with python -m unittest tools.test_tool_calls."""
+"""Run from the project root with python -m unittest tests.test_tool_calls."""
 import json
 import unittest
 

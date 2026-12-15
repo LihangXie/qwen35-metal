@@ -12,6 +12,13 @@
 
 Python 的 Transformers 和 NumPy 仅用于离线验证与打包，生产 CLI 无需加载这些库。
 
+## 前向实现
+
+- 24 层中有 18 层 Gated DeltaNet 和 6 层门控全注意力。DeltaNet 先做因果深度卷积，再对 Q/K 做 L2 归一化，并保持每头的 FP32 矩阵状态。读出经过带 SiLU 门的 RMSNorm。
+- 全注意力的 Q 投影把 query 和 gate 按头交错存放，计算时分别取出。每个 256 维 Q/K 头只旋转前 64 维，并沿用因果 GQA 和 KV cache。普通 RMSNorm 的倍率是 `1 + weight`。
+- Metal 通过 `mmap` 和共享 buffer 复用权重页。`metal-step` 每个算子同步一次，`metal` 将每 token 的算子编码进同一个 command buffer。两种模式使用同一组 kernel。
+- Q8 按每 32 个矩阵权重存放一组 int8 和一个 FP32 scale。卷积、归一化参数、DeltaNet 状态和所有累加保持 FP32。
+
 ## Prefill 与 decode
 
 BF16、planar Q8 和 INT4 prefill 可按 1～32 个 token 分块。默认 planar Q8 在 Metal GEMM 内反量化，按 FP32 SIMD-group 矩阵累加。完整块用 32×16 输出 tile，2～8 行尾块在组内补零，其他形状保留通用路径。GDN 在块内按因果顺序更新状态。只需生成时省去中间位置的 LM head，最后一个输入 token 用于生成首个输出。
@@ -39,5 +46,33 @@ Python 服务给每个 worker 独占一对管道。旧请求取消后必须先�
 ## 静态执行与状态
 
 当前 arena 已有固定偏移、显式 KV/卷积/递推状态和权重映射。GPU 命令仍由每次前向编码，Metal 的 command buffer 和 encoder 仍按提交创建；激活 arena 还没有按生命周期全面复用。后续静态执行计划将在固定模型层序上预计算调用、形状和状态更新，使 prefill 与 decode 可独立选核，并保留 CPU 和逐算子路径。
+
+## 一次验收
+
+以下命令从仓库根目录运行。
+
+先安装 `hf` CLI，以及带 Qwen3.5 支持的 Transformers、PyTorch、NumPy。Apple [metal-cpp](https://developer.apple.com/metal/cpp/) 头文件默认放在 `vendor/metal-cpp`，也可用 `METAL_CPP` 指向包含 `Metal/` 和 `Foundation/` 的目录。通过 `QWEN_PYTHON` 可指定已安装依赖的解释器。
+
+```sh
+sh tools/accept.sh
+```
+
+脚本下载官方 checkpoint 到 `weights/hf35`，构建 Metal 二进制，依次比较 BF16 和 Q8 在 CPU、逐算子 Metal、每 token 合并提交 Metal 上的全词表 logits 和贪心 token。Q8 的参考使用同一份量化权重反量化为 FP32，脚本同时报告它相对原始 BF16 的偏差。打包文件保存在 `weights/qwen35-bf16.bin` 和 `weights/qwen35-q8.bin`。
+
+## 命令行推理
+
+```sh
+make
+python3 tools/pack.py weights/hf35 weights/qwen35-bf16.bin
+python3 tools/chat.py weights/hf35 weights/qwen35-bf16.bin '用一句话解释统一内存'
+python3 tools/chat.py weights/hf35 weights/qwen35-q8.bin '用一句话解释统一内存' --backend metal
+```
+
+C++ 也可以直接接收 token ID。加 `--logits FILE` 可导出每个实际前向位置的全词表 FP32 logits。
+
+```sh
+./build/qwen weights/qwen35-bf16.bin --generate 8 9707
+python3 tools/verify.py --both
+```
 
 [优化进度](OPTIMIZATION.md) · [测量说明](BENCHMARK.md)

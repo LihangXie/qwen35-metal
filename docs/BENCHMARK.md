@@ -2,7 +2,7 @@
 
 ## M4 分块 prefill 与前缀缓存（2026-12-15）
 
-[性能表](README.md#m4-性能实测) · [测试记录](benchmarks/results/prefill-m4.json)。新旧服务均用相同的果园建议任务，计时从发送 HTTP 请求到首个非空 SSE 文本片段。新版本冷请求统一使用 8,192 窗口，预热一次，显式要求所有测量行的缓存命中为零。旧版前四档的服务窗口为 4,096。不同批次会受 GPU 负载影响。
+[性能表](../README.md#m4-性能实测) · [测试记录](../benchmarks/results/prefill-m4.json)。新旧服务均用相同的果园建议任务，计时从发送 HTTP 请求到首个非空 SSE 文本片段。新版本冷请求统一使用 8,192 窗口，预热一次，显式要求所有测量行的缓存命中为零。旧版前四档的服务窗口为 4,096。不同批次会受 GPU 负载影响。
 
 服务端执行 `make serve SERVE_ARGS="--context 8192 --prefix-cache-slots 0"`，在另一终端运行以下命令。
 
@@ -46,7 +46,7 @@ python3 tools/benchmark.py --model weights/qwen35-q8-planar-joined-head4.bin \
 对照旧版引擎和相同的 Q8 + INT4 Head 权重，NumPy `default_rng(33)` 为每组生成 [0, 60000) 随机 ID。32 行块测 355、513、584 个位置，31 行块测 561 个位置。逐位置比较全词表 logits，2,013 个位置贪心选择一致，最大绝对误差 3.41e-5。这项检查只比较本次内核改动，不衡量量化对任务质量的影响。
 
 ```sh
-QWEN_TEST_METAL=1 python3 -m unittest tools.test_worker tools.test_tool_calls
+QWEN_TEST_METAL=1 python3 -m unittest tests.test_worker tests.test_tool_calls
 ```
 
 集成测试使用独立子进程，检查前缀分叉、输出长度变化、取消和恢复、排队超时、进程崩溃自动重启。需要本机 Metal 和默认权重。
@@ -68,7 +68,7 @@ Qwen3.5-0.8B，Q8 joined 主体与输入嵌入，独立 Group64 INT4 输出，�
 python3 tools/benchmark_api.py --output build/api-4k.json
 ```
 
-另用 `make serve SERVE_ARGS="--context 8192"` 临时扩大窗口，执行一次 `python3 tools/benchmark_api.py --lengths 7168 --tokens 1024 --repeat 1 --output build/api-8k.json`。首段延迟 97.17 s，全程 116.11 s，Decode 54.01 tok/s。按连续 256 个输出 token 分四段，分别为 56.46、54.48、53.95、51.40 tok/s。这是单次满窗测试。两组 [请求记录](benchmarks/results/api-q8-head4-m4.json) 包含逐片段的到达时间，单位为毫秒。
+另用 `make serve SERVE_ARGS="--context 8192"` 临时扩大窗口，执行一次 `python3 tools/benchmark_api.py --lengths 7168 --tokens 1024 --repeat 1 --output build/api-8k.json`。首段延迟 97.17 s，全程 116.11 s，Decode 54.01 tok/s。按连续 256 个输出 token 分四段，分别为 56.46、54.48、53.95、51.40 tok/s。这是单次满窗测试。两组 [请求记录](../benchmarks/results/api-q8-head4-m4.json) 包含逐片段的到达时间，单位为毫秒。
 
 混合权重数值验收可使用以下命令。参考模型分别反量化输入嵌入和输出投影。
 
@@ -92,7 +92,7 @@ python3 tools/verify.py --checkpoint weights/hf35 --binary build/qwen-metal --ba
 
 接收同样问题 ID、模型格式、prompt、生成长度和软硬件设置后再比较。当前固定任务集默认每题 16 个输出，首 token 后的 TPOT 单独统计。聚合 runtime 指标按 prefill 输入数及 decode 的首 token 以后输出数归一化。GPU span 来自 command buffer 时间戳，与 CPU 等待时间可能重叠。有时间戳缺失时，汇总不报告 GPU 毫秒数。
 
-[BF16 历史数据](benchmarks/results/mt-bench-bf16-gdn-block.json) · [BF16 355-token 诊断](benchmarks/results/decode-profile-bf16-gdn-stages.json) · [Q8 对照](benchmarks/results/decode-compare-planar.json) · [llama.cpp 结果](benchmarks/results/llama-bench-qwen35-q8-q4.json)
+[BF16 历史数据](../benchmarks/results/mt-bench-bf16-gdn-block.json) · [BF16 355-token 诊断](../benchmarks/results/decode-profile-bf16-gdn-stages.json) · [Q8 对照](../benchmarks/results/decode-compare-planar.json) · [llama.cpp 结果](../benchmarks/results/llama-bench-qwen35-q8-q4.json)
 
 ## P0-1 复现
 
@@ -124,7 +124,7 @@ done
 
 [Apple GPU 带宽计数器](https://developer.apple.com/documentation/xcode/measuring-the-gpus-use-of-memory-bandwidth) · [GPU 性能计数器](https://developer.apple.com/documentation/xcode/analyzing-apple-gpu-performance-using-counter-statistics)
 
-[CPU 冒烟原始记录](benchmarks/results/p0-cpu-smoke.json)只用于校验报告的 prefill 口径与输出格式。
+[CPU 冒烟原始记录](../benchmarks/results/p0-cpu-smoke.json)只用于校验报告的 prefill 口径与输出格式。
 
 ## P0-1 M4 实测
 
@@ -144,7 +144,7 @@ done
 
 BF16 SIMD 端到端吞吐提高 6.6%。Head 达到 90 GB/s 的形状级目标。Q8 planar 在 down 显著改善，gate 的耗时反而增加约 22%。这组单算子数据进一步支持按形状比较 kernel。CPU 编码不到 0.1 ms/token，GPU span 占大部分整步时间。两种模式都有 471 次 dispatch，全部显式 barrier 与实际 GPU 空档的关系仍需 trace。
 
-原始 `p0-gemv-*.json` 与端到端 `p0-*.json` 保存在 [benchmarks/results](benchmarks/results/)。
+原始 `p0-gemv-*.json` 与端到端 `p0-*.json` 保存在 [benchmarks/results](../benchmarks/results/)。
 
 ## Q8 Decode 分项计时
 
@@ -214,7 +214,7 @@ p="$HOME/project/macOcr/vllm-mlx/.venv/bin/python"
 
 静态计算中，同输入投影减少 90 次 dispatch，ResidualNorm 减少 48 次，GDN 减少 36 次，短上下文 Full Attention 减少 60 次。固定题集范围内预计总数从 473 降至 239，需用 runtime stats 核对。异步路径会提前生成 decode 位置的 RoPE 表，避免 GPU 执行时 CPU 写共享 scratch。保持每步一次提交和一次完成等待，单独记录 GPU span、编码时间和墙钟时间。等待指标只统计真正等待的时长，采样口径和串行版本的重叠区间不同。
 
-[SIMD RMSNorm 基准](benchmarks/results/q8-rmsnorm-simd.json) · [float4 + GPU greedy 基准](benchmarks/results/q8-gpu-sampling.json)
+[SIMD RMSNorm 基准](../benchmarks/results/q8-rmsnorm-simd.json) · [float4 + GPU greedy 基准](../benchmarks/results/q8-gpu-sampling.json)
 
 ## Q8 分块 Prefill
 

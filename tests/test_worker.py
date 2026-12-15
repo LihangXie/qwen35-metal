@@ -1,4 +1,4 @@
-"""Opt-in Metal integration checks. Run QWEN_TEST_METAL=1 python -m unittest tools.test_worker."""
+"""Opt-in Metal integration checks. Run QWEN_TEST_METAL=1 python -m unittest tests.test_worker."""
 import asyncio
 import os
 from types import SimpleNamespace

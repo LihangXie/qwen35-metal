@@ -4,7 +4,7 @@
 #include <Metal/Metal.hpp>
 #include <array>
 
-#include "build/metal_source.hpp"
+#include "metal_source.hpp"
 
 struct Metal {
     NS::SharedPtr<NS::AutoreleasePool> pool;

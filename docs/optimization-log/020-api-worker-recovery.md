@@ -9,9 +9,9 @@
 双 worker 实测中，先提交 3,840 token 请求，约 200 ms 后提交 16 token 请求，均生成 12 token。长请求全程 4.58 秒，短请求 0.35 秒先完成。该测试验证请求可并发执行，两个进程仍会竞争 GPU 带宽。
 
 ```sh
-QWEN_TEST_METAL=1 python3 -m unittest tools.test_worker tools.test_tool_calls
+QWEN_TEST_METAL=1 python3 -m unittest tests.test_worker tests.test_tool_calls
 ```
 
 六项测试通过，覆盖缓存分叉与取消、排队超时、强制终止独立测试 worker 后自动恢复，以及工具调用解析。
 
-[启动参数与日志口径](../../README.md#多轮对话与服务诊断) · [复现步骤](../../BENCHMARK.md) · [请求数据](../../benchmarks/results/prefill-m4.json)
+[启动参数与日志口径](../../README.md#多轮对话与服务诊断) · [复现步骤](../BENCHMARK.md) · [请求数据](../../benchmarks/results/prefill-m4.json)

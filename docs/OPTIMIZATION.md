@@ -15,13 +15,13 @@
 
 ## 本次 P0-1
 
-基线提交为 `ea53840`，其后先归档三组现成的 M4 数据，再提交 P0-1 代码。核心是 `kernels.metal::matvec_bf16_simd`、`metal_backend.hpp::Metal::run`/ `submit`、`qwen.cpp::benchmark_gemv` 和 `tools/benchmark.py::summarize`。每组 32 个 lane 复用一批 FP32 激活计算四行 BF16 点积，读入四个连续 BF16 权重并在寄存器扩展；FP32 累加由 `simd_sum` 规约。该路径对输入宽度为 128 的倍数、输出不少于 128 行的矩阵启用，其他形状使用原 GEMV。
+基线提交为 `ea53840`，其后先归档三组现成的 M4 数据，再提交 P0-1 代码。核心是 `src/kernels.metal::matvec_bf16_simd`、`src/metal_backend.hpp::Metal::run`/ `submit`、`src/qwen.cpp::benchmark_gemv` 和 `tools/benchmark.py::summarize`。每组 32 个 lane 复用一批 FP32 激活计算四行 BF16 点积，读入四个连续 BF16 权重并在寄存器扩展；FP32 累加由 `simd_sum` 规约。该路径对输入宽度为 128 的倍数、输出不少于 128 行的矩阵启用，其他形状使用原 GEMV。
 
 Q8 的 planar SIMD 分工沿用上一阶段已实测的选择。微基准支持直接量化 GEMV 与 FP32 scale，词表矩阵仍与 embedding 权重共享。
 
 CPU 和 Metal 宿主程序构建通过，BF16、原 Q8、planar Q8 的 CPU fixture 数值回归通过。CPU 模拟验证了 BF16 多行映射与尾行，覆盖 128～3584 列，最大点积绝对误差为 3.06e-5。34-token 实际模型 CPU 冒烟跑分成功导出新 prefill 指标。用户的 Metal 实机结果已归档。GPU span、dispatch 和同步数据已记录，Instruments 硬件计数器数据暂缺。
 
-[历史优化记录](docs/optimization-log/README.md) · [测试口径](BENCHMARK.md)
+[历史优化记录](optimization-log/README.md) · [测试口径](BENCHMARK.md)
 
 ## 本次 P0-2
 
@@ -29,7 +29,7 @@ CPU 和 Metal 宿主程序构建通过，BF16、原 Q8、planar Q8 的 CPU fixtu
 
 ## Q8 Decode 分项诊断
 
-基线提交为 `9b45628`。`metal_backend.hpp::Metal::open_encoder` 和 `collect_budget` 为主体 GEMV 与 LM Head 采集 GPU 时间戳。`qwen.cpp::DecodeProfile` 与 `tools/benchmark.py::summarize` 汇总每 token 的 Host、LM Head、主体 GEMV 和 GPU 剩余时间。测量模式保留每步一次提交及一次等待，另计计数器读取开销。基线与采样组的 GPU span、生成 token 和分项时间一起验收。详见 [运行命令和计时口径](BENCHMARK.md#q8-decode-分项计时)。
+基线提交为 `9b45628`。`src/metal_backend.hpp::Metal::open_encoder` 和 `collect_budget` 为主体 GEMV 与 LM Head 采集 GPU 时间戳。`src/qwen.cpp::DecodeProfile` 与 `tools/benchmark.py::summarize` 汇总每 token 的 Host、LM Head、主体 GEMV 和 GPU 剩余时间。测量模式保留每步一次提交及一次等待，另计计数器读取开销。基线与采样组的 GPU span、生成 token 和分项时间一起验收。详见 [运行命令和计时口径](BENCHMARK.md#q8-decode-分项计时)。
 
 基于 `df9fcf2` 的下一次诊断增加 GDN、Full Attention、杂项与 pass 间空档，并提供逐 dispatch 采样。GEMV 和其他 shader 沿用原实现。脚本汇总三种运行的结果与采样扰动，四项新计时待 M4 实机验收。[拆分与复现](BENCHMARK.md#q8-gpu-剩余时间拆分)
 
