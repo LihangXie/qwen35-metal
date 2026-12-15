@@ -885,7 +885,32 @@ kernel void delta_recur_gates(device float* s [[buffer(0)]], device const uchar*
         decay = exp(-exp(unpack_fp32(w + a.scratch1, head)) * softplus_fp32(z));
         beta = 1.0f / (1.0f + exp(-s[a.scratch0 + head]));
     }
-    recur_channel(s, a, i, simd_broadcast_first(decay), simd_broadcast_first(beta));
+    decay = simd_broadcast_first(decay);
+    beta = simd_broadcast_first(beta);
+    if (a.n != 128) {
+        recur_channel(s, a, i, decay, beta);
+        return;
+    }
+    // One output column per lane. Keep the decayed state local across both
+    // reductions and preserve the FP32 accumulation order of recur_channel.
+    device const float* q = s + a.x + (head / a.groups) * 128;
+    device const float* k = q + a.stride;
+    device float* state = s + a.aux + head * 128 * a.p + i % a.p;
+    float column[128], estimate = 0.0f;
+    #pragma unroll
+    for (uint j = 0; j < 128; ++j) {
+        column[j] = state[j * a.p] * decay;
+        estimate += column[j] * k[j];
+    }
+    float correction = (s[a.x + 2 * a.stride + i] - estimate) * beta;
+    float scale = 1.0f / sqrt(float(a.n)), result = 0.0f;
+    #pragma unroll
+    for (uint j = 0; j < 128; ++j) {
+        float updated = column[j] + k[j] * correction;
+        state[j * a.p] = updated;
+        result += updated * (q[j] * scale);
+    }
+    s[a.out + i] = result;
 }
 
 // Four columns per SIMD group. Each column is split across eight lanes.
