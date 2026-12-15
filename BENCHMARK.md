@@ -1,5 +1,32 @@
 # 性能基线与测量
 
+## M4 默认 HTTP 服务实测（2026-12-15）
+
+Qwen3.5-0.8B，Q8 joined 主体与输入嵌入，独立 Group64 INT4 输出，单线程 DeltaGates 局部状态列，异步逐 token 解码。通过本机 HTTP SSE 发请求，测量到第一个非空文本片段的延迟。Decode 速度用输出 token 数减一除以首尾非空文本片段之间的时间。每个长度三次，每次 256 个输出 token，预热一次，正序、逆序、正序交替。所有输出均达到长度上限，每个输出 token 对应一个非空片段，同一输入的输出哈希一致。
+
+| 输入 token | 首段延迟中位数 | Decode 中位数（tok/s） | 最低～最高 | 整次请求中位数 |
+|---:|---:|---:|---:|---:|
+| 128 | 0.174 s | 92.36 | 92.10～93.63 | 2.94 s |
+| 1024 | 2.506 s | 94.88 | 94.58～95.58 | 5.20 s |
+| 2048 | 8.762 s | 86.73 | 86.15～87.07 | 11.69 s |
+| 3840 | 28.488 s | 74.93 | 73.06～79.82 | 31.87 s |
+
+默认窗口 4096。第三轮长输入期间还做了断连恢复测试，服务串行处理，首段延迟包含可能的排队时间。输入为重复的英文果园背景和列举建议的指令，仅用于吞吐测试。生成速度不包含输入处理，短 prompt 的 CLI 单次成绩不能代表长上下文服务。服务启动后在另一终端执行以下命令。
+
+```sh
+python3 tools/benchmark_api.py --output build/api-4k.json
+```
+
+另用 `make serve SERVE_ARGS="--context 8192"` 临时扩大窗口，执行一次 `python3 tools/benchmark_api.py --lengths 7168 --tokens 1024 --repeat 1 --output build/api-8k.json`。首段延迟 97.17 s，全程 116.11 s，Decode 54.01 tok/s。按连续 256 个输出 token 分四段，分别为 56.46、54.48、53.95、51.40 tok/s。这是单次满窗测试。两组 [请求记录](benchmarks/results/api-q8-head4-m4.json) 包含逐片段的到达时间，单位为毫秒。
+
+混合权重数值验收可使用以下命令。参考模型分别反量化输入嵌入和输出投影。
+
+```sh
+python3 tools/verify.py --checkpoint weights/hf35 --binary build/qwen-metal --backend metal \
+  --q8-planar-joined --int4-head --q8-fast --fuse-decode --flash-decode --decode-async \
+  --tokens 248045 872 198 9707 11 12345 248046 198 248045 77091 198
+```
+
 ## 已有 M4 实测
 
 | 路径 | Decode | 平均 TPOT | 说明 |
