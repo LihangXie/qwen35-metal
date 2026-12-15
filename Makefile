@@ -1,7 +1,12 @@
 CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra -Wpedantic
-METAL_CPP ?= vendor/metal-cpp
 QWEN_PYTHON ?= python3
 SERVE_ARGS ?=
+
+ifneq ($(wildcard vendor/metal-cpp/Foundation/Foundation.hpp),)
+METAL_CPP ?= vendor/metal-cpp
+else
+METAL_CPP ?= $(shell "$(QWEN_PYTHON)" -c 'from pathlib import Path; from sysconfig import get_path; print(Path(get_path("platlib")) / "mlx/include/metal_cpp")')
+endif
 
 .PHONY: all metal serve
 all: build/qwen
@@ -18,5 +23,10 @@ build/metal_source.hpp: kernels.metal
 	{ printf 'static constexpr auto metal_source = R"MSL(\n'; cat $<; printf '\n)MSL";\n'; } > $@
 
 build/qwen-metal: qwen.cpp metal_backend.hpp build/metal_source.hpp
-	$(CXX) $(CXXFLAGS) -ffp-contract=off -DQWEN_METAL -isystem "$(METAL_CPP)" qwen.cpp \
+	@headers="$(METAL_CPP)"; \
+	if [ ! -f "$$headers/Foundation/Foundation.hpp" ] || [ ! -f "$$headers/Metal/Metal.hpp" ]; then \
+		echo "metal-cpp headers not found in $$headers. Set METAL_CPP to the directory containing Foundation/ and Metal/." >&2; \
+		exit 1; \
+	fi; \
+	$(CXX) $(CXXFLAGS) -ffp-contract=off -DQWEN_METAL -isystem "$$headers" $< \
 		-framework Metal -framework Foundation -framework QuartzCore -o $@

@@ -2,3 +2,4 @@
 /weights/
 /vendor/
 __pycache__/
+/qwen.log
