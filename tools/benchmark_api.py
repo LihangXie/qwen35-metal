@@ -10,7 +10,10 @@ from urllib.request import Request, urlopen
 
 from transformers import AutoTokenizer
 
-ROOT = Path(__file__).resolve().parents[1]
+if __package__:
+    from .models import DEFAULT_MODEL, PRESETS
+else:
+    from models import DEFAULT_MODEL, PRESETS
 
 
 def messages_for(tokenizer, target):
@@ -77,8 +80,8 @@ def measure(args, messages, target, limit):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--model", default="qwen3.5-0.8b")
-    parser.add_argument("--checkpoint", type=Path, default=ROOT / "weights/hf35")
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--lengths", nargs="+", type=int, default=[128, 1024, 2048, 3840])
     parser.add_argument("--tokens", type=int, default=256)
     parser.add_argument("--repeat", type=int, default=3)
@@ -89,7 +92,8 @@ def main():
         parser.error("Expected a valid port, repeat >= 1 and 2 to 1024 output tokens")
     if len(set(args.lengths)) != len(args.lengths) or min(args.lengths) < 1:
         parser.error("Input lengths must be unique and positive")
-    tokenizer = AutoTokenizer.from_pretrained(args.checkpoint, local_files_only=True)
+    checkpoint = args.checkpoint or PRESETS.get(args.model, PRESETS[DEFAULT_MODEL]).checkpoint
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
     prompts = {n: messages_for(tokenizer, n) for n in args.lengths}
     measure(args, messages_for(tokenizer, 128), 128, 32)
     args.output.parent.mkdir(parents=True, exist_ok=True)

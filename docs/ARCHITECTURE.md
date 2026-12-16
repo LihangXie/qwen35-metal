@@ -1,16 +1,24 @@
-# Qwen3.5-0.8B Metal 推理引擎
+# Qwen3.5 Metal 推理引擎
 
 ## 模块
 
-| 层 | 当前职责 |
+| 模块 | 责任 |
 |---|---|
-| 应用 | `tools/chat.py` 调用 tokenizer 和 C++ CLI。构建与推理使用 C++20、metal-cpp 和 Metal Shader。 |
-| 推理控制 | `infer` 管理 token、位置、EOS、计时和数据输出。 |
-| 模型执行 | `State::forward` 准备 RoPE 和提交 `State::encode`。后者按固定层序构建 Full Attention、Gated DeltaNet 和 MLP 的调用。 |
-| 计算后端 | `Cpu` 是数值参考，`metal-step` 逐算子同步，`metal` 默认合并命令。 |
-| 内存 | `Mapping` 映射权重，`State` 在请求初始化计算 arena 偏移。Metal 共享权重映射，静态预分配 KV、GDN 和卷积状态以及激活。 |
+| [模型预设](../tools/models.py) | 将 API 模型名映射到分词器和打包权重。启动前用打包器的规则从检查点配置重建 96 字节文件头，拒绝不匹配的文件。 |
+| [命令行入口](../src/qwen.cpp) | 解析 CLI、验证运行参数、选择模型和计算后端。 |
+| [Worker 协议](../src/worker.hpp) | 处理预热、请求、取消、输出及统计，不解析模型层。 |
+| [运行时](../src/runtime.hpp) | 管理分块、跨请求前缀复用、同步和异步解码、采样及性能计时。 |
+| [Qwen3.5 模型](../src/models/qwen35.hpp) | 解析权重布局，规划 arena，准备位置编码，构建各层前向并定义停止条件和需要保存的状态。 |
+| [公共接口](../src/core.hpp) | 共享权重视图、内存映射、算子参数和计时结构。 |
+| [CPU](../src/cpu_backend.hpp) 和 [Metal](../src/metal_backend.hpp) | 根据权重视图和算子参数执行计算。CPU 提供数值参考，Metal 支持逐算子同步和合并提交。 |
 
-Python 的 Transformers 和 NumPy 仅用于离线验证与打包，生产 CLI 无需加载这些库。
+### 模型和运行时的边界
+
+0.8B 与 2B 共用 `qwen35::Model` 和 `qwen35::State`。前者持有映射和权重偏移，后者按配置和会话容量分配缓冲区。两个模型均有 24 层，隐藏宽度分别为 1,024 和 2,048，MLP 中间宽度分别为 3,584 和 6,144。图像、视频和 MTP 权重不参与文本前向。
+
+`infer` 与 `worker_loop` 通过 C++ 模板使用模型状态。运行时调用 `prepare_positions` 和 `encode`，通过 `vocab_size`、`is_stop` 判断输出范围与结束条件，通过 `checkpoint` 取得需要复制的可变状态。采样和异步提交使用状态提供的 logits、采样临时区和 token 缓冲偏移。后端接收 `WeightView`，不依赖 Qwen 层结构。
+
+同架构的新尺寸可复用前向与算子，仍需逐一验证形状、分片和内存上限。当前 QW35 格式只支持一个文本权重分片、最多 32 层，单个打包文件小于 4 GiB。其他架构还需要各自的打包规则、状态布局与前向实现。
 
 ## 前向实现
 

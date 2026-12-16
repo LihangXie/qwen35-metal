@@ -12,7 +12,8 @@ import numpy as np
 import torch
 from transformers import Qwen3_5TextConfig, Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration
 
-from pack import group64_bits, int4_weight_format, pack, packed_layout
+from models import PRESETS
+from pack import group64_bits, int4_weight_format, pack, packed_layout, text_config
 
 
 def fixture(path, int4=False):
@@ -252,13 +253,15 @@ def main():
             fixture(checkpoint, int4=args.int4)
         packed_dir = args.packed_dir or work
         packed_dir.mkdir(parents=True, exist_ok=True)
+        config = text_config(json.loads((checkpoint / "config.json").read_text()))
+        prefix = next((p.file_prefix for p in PRESETS.values() if p.hidden_size == config["hidden_size"]), "qwen35")
         original = reference(checkpoint, None, args.tokens, False)
         selected = int4_weight_format(args.head_bits) if args.int4 else 2 if args.q8_planar else int(args.q8)
         for weight_format in ([0, 1] if args.both else [selected]):
             label = f"INT4-head{args.head_bits}" if args.int4 else ("BF16", "Q8", "Q8-planar")[weight_format]
             if args.q8_planar_joined:
                 label = "Q8-planar-joined-head4" if args.int4_head else "Q8-planar-joined"
-            packed = packed_dir / f"qwen35-{label.lower()}.bin"
+            packed = packed_dir / f"{prefix}-{label.lower()}.bin"
             print(f"Checking {label}", flush=True)
             pack(checkpoint, packed, weight_format, args.q8_planar_joined, args.int4_head)
             expected = reference(checkpoint, packed, args.tokens, weight_format) if weight_format else original

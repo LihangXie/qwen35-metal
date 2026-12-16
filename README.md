@@ -1,10 +1,10 @@
-# Qwen3.5-0.8B Metal
+# Qwen3.5 Metal
 
-在 Apple Silicon Mac 上运行 Qwen3.5-0.8B 文本模型。推理引擎使用 C++20 和 Metal，本机应用和 Agent 可以通过 OpenAI Chat Completions 接口调用，支持逐 token 流式输出。
+在 Apple Silicon Mac 上运行 Qwen3.5 文本模型，支持 0.8B 和 2B。推理引擎使用 C++20 和 Metal，本机应用和 Agent 可以通过 OpenAI Chat Completions 接口调用，支持逐 token 流式输出。
 
-默认使用 Q8 主体、Q8 输入嵌入和独立的 INT4 输出层，打包权重约 **945 MiB**。在 Apple M4 上，关闭前缀缓存，输入 1,024 token 时，首段文本延迟中位数为 **0.743 秒**，随后生成速度中位数为 **99.75 tok/s**。
+默认模型为 0.8B，使用 Q8 主体、Q8 输入嵌入和独立的 INT4 输出层，打包权重约 **945 MiB**。在 Apple M4 上，关闭前缀缓存，输入 1,024 token 时，首段文本延迟中位数为 **0.743 秒**，随后生成速度中位数为 **99.75 tok/s**。
 
-[快速启动](#快速启动) · [接入其他-agent](#接入其他-agent) · [M4 性能实测](#m4-性能实测) · [项目结构](#项目结构) · [架构](docs/ARCHITECTURE.md)
+[快速启动](#快速启动) · [选择模型](#选择模型) · [接入其他-agent](#接入其他-agent) · [M4 性能实测](#m4-性能实测) · [项目结构](#项目结构) · [架构](docs/ARCHITECTURE.md)
 
 ## 快速启动
 
@@ -43,6 +43,32 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"qwen3.5-0.8b","messages":[{"role":"user","content":"用一句话解释统一内存"}],"temperature":0,"max_tokens":64}'
 ```
 
+## 选择模型
+
+每个服务进程启动时选择一个模型。默认的 `make serve` 保持 0.8B 的文件路径和 API 名称。2B 使用单独的检查点和打包文件，两个模型都使用 Q8 主体、Q8 输入嵌入和独立的 INT4 输出头。
+
+| MODEL 与 API 模型名 | 检查点目录 | 打包权重 |
+|---|---|---|
+| `qwen3.5-0.8b` | `weights/hf35` | `weights/qwen35-q8-planar-joined-head4.bin` |
+| `qwen3.5-2b` | `weights/hf35-2b` | `weights/qwen35-2b-q8-planar-joined-head4.bin` |
+
+首次使用 [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) 时，先按上面的首次安装说明准备依赖，再下载和打包。若已安装检查点，只需打包一次。示例使用端口 8001，便于与现有服务并行测试。
+
+```sh
+hf download Qwen/Qwen3.5-2B --local-dir weights/hf35-2b
+make pack MODEL=qwen3.5-2b
+make serve MODEL=qwen3.5-2b SERVE_ARGS="--port 8001"
+```
+
+```sh
+curl -fsS http://127.0.0.1:8001/v1/models
+curl -fsS http://127.0.0.1:8001/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.5-2b","messages":[{"role":"user","content":"用一句话解释统一内存"}],"max_tokens":64}'
+```
+
+`MODEL` 对应 `tools/serve.py --model`。自定义权重或分词器路径可用 `--weights` 和 `--checkpoint` 覆盖，启动前会检查配置和权重头是否匹配。`--model-id` 可设置客户端看到的别名。请求里的 `model` 必须与该进程的 `/v1/models` 一致。
+
 ## 接入其他 Agent
 
 适合让同一台 Mac 上的 Agent 把摘要、分类、翻译等纯文本任务交给本地模型。服务仅监听本机回环地址，拒绝带 `Origin` 的浏览器请求。远程或容器中的 `127.0.0.1` 指向它们自己的环境。
@@ -51,7 +77,7 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
 |---|---|
 | 接口 | OpenAI Chat Completions |
 | Base URL | `http://127.0.0.1:8000/v1` |
-| 模型名 | `qwen3.5-0.8b`，可通过 `GET /v1/models` 查询 |
+| 模型名 | `qwen3.5-0.8b` 或 `qwen3.5-2b`，可通过 `GET /v1/models` 查询 |
 | API Key | 本机免认证，必填时写 `local` |
 | 采样 | 贪心解码，省略采样参数或使用 `temperature=0`、`top_p=1`、`n=1` |
 | 输出 | 默认 256 token，单次最多 1,024，支持 `stream=true` |
@@ -105,7 +131,22 @@ for chunk in reply:
 
 ## M4 性能实测
 
-2026-12-15，Apple M4，预热后用本机 HTTP SSE 测量。新版本设置 8,192 上下文、单 worker、关闭前缀缓存。前五行各三次，取中位数。最后一行仅一次。旧版 4K 以内使用 4,096 窗口，最后一行使用 8,192 窗口。
+### 0.8B 与 2B 对照
+
+Apple M4，单 worker，4,096 上下文，HTTP SSE，每次输出 64 token。每档连续测三对请求并取中位数。第一条请求缓存命中为零，第二条重复原输入，分别复用 352 和 992 个 token。生成速度取首次请求的首尾可见文本间隔。
+
+| 模型 | 输入 token | 首次首段 | 重复首段 | 生成速度 |
+|---|---:|---:|---:|---:|
+| qwen3.5-0.8b | 355 | 277.0 ms | 20.3 ms | 98.95 tok/s |
+| qwen3.5-0.8b | 1,024 | 764.3 ms | 29.4 ms | 93.35 tok/s |
+| qwen3.5-2b | 355 | 551.1 ms | 37.1 ms | 47.10 tok/s |
+| qwen3.5-2b | 1,024 | 1522.2 ms | 54.9 ms | 46.56 tok/s |
+
+[验证方法与局限](docs/optimization-log/021-qwen35-2b.md) · [两种模型的测试数据](benchmarks/results/qwen35-sizes-m4.json)
+
+### 0.8B 长上下文对照
+
+2026-12-15，0.8B，Apple M4，预热后用本机 HTTP SSE 测量。新版本设置 8,192 上下文、单 worker、关闭前缀缓存。前五行各三次，取中位数。最后一行仅一次。旧版 4K 以内使用 4,096 窗口，最后一行使用 8,192 窗口。
 
 | 输入 token | 输出 token | 旧版首段 | 当前首段 | 生成速度 | 整次请求 |
 |---:|---:|---:|---:|---:|---:|
@@ -124,7 +165,7 @@ for chunk in reply:
 
 | 目录 | 内容 |
 |---|---|
-| [src/](src/) | [推理引擎](src/qwen.cpp)、[Metal 后端](src/metal_backend.hpp)和 [GPU 算子](src/kernels.metal) |
+| [src/](src/) | [命令行入口](src/qwen.cpp)、[运行时](src/runtime.hpp)、[Qwen3.5 前向](src/models/qwen35.hpp)、[Metal 后端](src/metal_backend.hpp)和 [GPU 算子](src/kernels.metal) |
 | [tools/](tools/) | API 服务、聊天、权重打包、数值验证和性能测试入口 |
 | [tests/](tests/) | 工具调用与常驻 worker 的回归测试 |
 | [docs/](docs/) | 架构、性能测试方法、优化进度、[逐步实现记录](docs/optimization-log/README.md)和[第三方来源](docs/THIRD_PARTY.md) |
@@ -140,8 +181,9 @@ for chunk in reply:
 |---|---|
 | `make` | 构建 CPU 版本 |
 | `make metal` | 构建 Metal 版本 |
+| `make pack` | 打包所选模型的本地检查点 |
 | `make serve` | 构建并启动本地 API |
 | `make test` | 运行普通测试，默认跳过 Metal 集成测试 |
-| `make test-metal` | 运行全部测试，需要 Apple GPU 和默认打包权重 |
+| `make test-metal` | 运行全部测试，需要 Apple GPU 和所选模型的打包权重 |
 
 [命令行推理](docs/ARCHITECTURE.md#命令行推理) · [数值验收](docs/ARCHITECTURE.md#一次验收) · [性能测试](docs/BENCHMARK.md) · [优化进度](docs/OPTIMIZATION.md)

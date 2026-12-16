@@ -130,12 +130,11 @@ def quantize_group64(out, raw, start, length, bits):
         out.write(scale.astype("<f4", copy=False).tobytes())
 
 
-def pack(directory, output, weight_format, joined=False, int4_head=False):
+def model_header(config, weight_format, joined=False, int4_head=False):
     if int4_head and not joined:
         raise ValueError("INT4 output head requires joined planar Q8")
     if joined and weight_format != 2:
         raise ValueError("joined weights require planar Q8")
-    config = json.loads((directory / "config.json").read_text())
     c = text_config(config)
     rope = c["rope_parameters"]
     layers = c["layer_types"]
@@ -155,8 +154,13 @@ def pack(directory, output, weight_format, joined=False, int4_head=False):
         "linear_value_head_dim", "linear_conv_kernel_dim")]
     full_mask = sum(1 << i for i, kind in enumerate(layers) if kind == "full_attention")
     magic = b"QW35TX03" if int4_head else b"QW35TX02" if joined else b"QW35TX01"
-    header = struct.pack("<8s16I2f16x", magic, *dims, weight_format, rotary, *linear, full_mask,
-                         c["rms_norm_eps"], rope["rope_theta"])
+    return struct.pack("<8s16I2f16x", magic, *dims, weight_format, rotary, *linear, full_mask,
+                       c["rms_norm_eps"], rope["rope_theta"])
+
+
+def pack(directory, output, weight_format, joined=False, int4_head=False):
+    config = json.loads((directory / "config.json").read_text())
+    header = model_header(config, weight_format, joined, int4_head)
     index = directory / "model.safetensors.index.json"
     if index.exists():
         mapping = json.loads(index.read_text())["weight_map"]

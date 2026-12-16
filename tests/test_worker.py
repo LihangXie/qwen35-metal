@@ -8,8 +8,10 @@ import unittest
 @unittest.skipUnless(os.environ.get("QWEN_TEST_METAL") == "1", "requires Apple GPU and packed weights")
 class WorkerTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        from tools.serve import DEFAULT_WEIGHTS, ROOT, Pool
-        self.args = SimpleNamespace(binary=ROOT / "build/qwen-metal", weights=DEFAULT_WEIGHTS,
+        from tools.models import DEFAULT_MODEL, PRESETS, ROOT
+        from tools.serve import Pool
+        preset = PRESETS[os.environ.get("QWEN_TEST_MODEL") or DEFAULT_MODEL]
+        self.args = SimpleNamespace(binary=ROOT / "build/qwen-metal", weights=preset.weights,
                                     context=4096, prefix_cache_slots=4, workers=1,
                                     queue_timeout=0.03, worker_timeout=30)
         self.pool = Pool(self.args)
