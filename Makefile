@@ -19,7 +19,9 @@ test:
 test-metal: metal
 	QWEN_TEST_METAL=1 "$(QWEN_PYTHON)" -m unittest discover -s tests
 
-build/qwen: src/qwen.cpp
+ENGINE_HEADERS := src/core.hpp src/cpu_backend.hpp src/models/qwen35.hpp src/runtime.hpp src/worker.hpp
+
+build/qwen: src/qwen.cpp $(ENGINE_HEADERS)
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -ffp-contract=off $< -o $@
 
@@ -27,7 +29,7 @@ build/metal_source.hpp: src/kernels.metal
 	mkdir -p build
 	{ printf 'static constexpr auto metal_source = R"MSL(\n'; cat $<; printf '\n)MSL";\n'; } > $@
 
-build/qwen-metal: src/qwen.cpp src/metal_backend.hpp build/metal_source.hpp
+build/qwen-metal: src/qwen.cpp $(ENGINE_HEADERS) src/metal_backend.hpp build/metal_source.hpp
 	@headers="$(METAL_CPP)"; \
 	if [ ! -f "$$headers/Foundation/Foundation.hpp" ] || [ ! -f "$$headers/Metal/Metal.hpp" ]; then \
 		echo "metal-cpp headers not found in $$headers. Set METAL_CPP to the directory containing Foundation/ and Metal/." >&2; \

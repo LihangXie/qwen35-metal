@@ -1,3 +1,6 @@
+#pragma once
+#include "core.hpp"
+
 #define NS_PRIVATE_IMPLEMENTATION
 #define MTL_PRIVATE_IMPLEMENTATION
 #include <Foundation/Foundation.hpp>
@@ -40,14 +43,14 @@ struct Metal {
     Pass current_pass = Pass::Other;
     MTL::Timestamp cpu_before = 0, gpu_before = 0, cpu_after = 0, gpu_after = 0;
 
-    Metal(const Model& model, U size, bool step, bool q8_gemv_packed, bool q8_fused_mlp,
+    Metal(WeightView model, U size, bool step, bool q8_gemv_packed, bool q8_fused_mlp,
           bool q8_lm_head_split, bool q8_fast, bool argmax, bool bf16_gemv,
           bool topk = false, bool fuse_decode = false, bool flash_decode = false)
         : pool(NS::TransferPtr(NS::AutoreleasePool::alloc()->init())),
           device(NS::TransferPtr(MTL::CreateSystemDefaultDevice())), step(step),
           q8_gemv_packed(q8_gemv_packed), q8_fused_mlp(q8_fused_mlp), q8_lm_head_split(q8_lm_head_split),
-          q8_fast(q8_fast), fuse_decode(fuse_decode), planar_q8(model.c.planar_q8()), bf16_gemv(bf16_gemv), int4(model.c.int4()),
-          tied_weight(model.embedding), tied_bits(int4 ? model.c.group64_bits(true) : 0),
+          q8_fast(q8_fast), fuse_decode(fuse_decode), planar_q8(model.planar_q8), bf16_gemv(bf16_gemv), int4(model.int4),
+          tied_weight(model.embedding), tied_bits(int4 ? model.tied_bits : 0),
           output_head(model.output_head) {
         if (!device) throw std::runtime_error("no Metal device available in this process");
         if (!device->hasUnifiedMemory())
@@ -102,9 +105,9 @@ struct Metal {
                 throw std::runtime_error("INT4 output requires two 32-lane SIMD groups");
         }
         const char* names[] = {
-            int4 ? "embed_group64" : planar_q8 ? "embed_q8_planar" : model.c.quantized() ? "embed_q8" : "embed_bf16",
+            int4 ? "embed_group64" : planar_q8 ? "embed_q8_planar" : model.quantized ? "embed_q8" : "embed_bf16",
             int4 ? "matvec_group64" : planar_q8 ? "matvec_q8_planar" : q8_gemv_packed ? "matvec_q8_packed"
-                      : model.c.quantized() ? "matvec_q8" : "matvec_bf16",
+                      : model.quantized ? "matvec_q8" : "matvec_bf16",
             "rms_norm", "rope", "copy_values", "attention_scores", "softmax",
             "attention_context", "residual_add", "swiglu",
             "sigmoid_gate", "delta_conv", "delta_l2", "delta_decay", "delta_recur",
